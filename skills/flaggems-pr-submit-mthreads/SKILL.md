@@ -434,6 +434,16 @@ push 到 fork。
 
 ### Phase 6: Create Upstream PR（MUST fill description）
 
+**写 body 前先读 [PR body 成品参考](references/pr-body-example.md)。** 该文件以
+[#10296](https://github.com/flagos-ai/FlagGems/pull/10296) 为格式来源，保存了本次确认后的
+`_foreach_mul_List` 完整成品（含 18 行实测数据），可离线对照。新 PR 保持同样的标题层级、
+段落顺序和两张性能表，只替换本算子的说明、实际测试路径 / marker、实测数据和变更文件。
+
+`create_pr.sh` / `format_benchmark.py --full` 生成的正文是草稿；发布前仍需对照成品核对，
+尤其不能把共享测试机械写成 `tests/test_<op>.py`，也不能沿用示例数据。
+用户另有格式要求时以用户要求为准。默认使用成品的简洁写法：Performance 下直接进入算子小标题，
+CI 安装故障、重跑权限等运行过程在交付说明中如实报告。
+
 ```bash
 bash /root/baai-internship/skills/flaggems-pr-submit-mthreads/scripts/create_pr.sh <op> \
   --repo-dir "$WT" --base-branch <base-branch>
@@ -446,19 +456,22 @@ bash /root/baai-internship/skills/flaggems-pr-submit-mthreads/scripts/create_pr.
 
 ## Summary
 Add a Moore Threads (MUSA) specialized Triton kernel for `<op>`, overriding the generic
-implementation via `runtime.replace_customized_ops()`. <one-line description>.
+implementation through the vendor backend registration. <one-line description>.
+
+<One short paragraph describing the implementation and fallback, if needed.>
 
 ## Testing
-- Reused the existing upstream accuracy tests `tests/test_<op>.py` (`-m <op>`)
-- Validated against reference on the MUSA device; specialization confirmed active via the
-  `GEMS_MTHREADS <OP>` debug log
-- Falls back to the generic implementation for unsupported dtype/device/shape (fp64/int64
-  not supported on Moore Threads hardware)
+- Reused the existing upstream accuracy tests: `<actual-test-path>` with `<actual-test-arguments>`
+  (<passed-count> passed on the MUSA device)
+- Benchmarked with the existing `<actual-benchmark-path>` with `<actual-benchmark-arguments>`
+- Specialization confirmed active via the `GEMS_MTHREADS` debug log emitted by the vendored
+  wrapper
+- Registered only under the MUSA backend, so other devices keep their existing path
 
 ## Performance
-Compared against the generic FlagGems implementation on Moore Threads (MUSA).
 
 ### <op>
+
 | dtype | Size | Torch Latency (ms) | Gems Latency (ms) | Speedup |
 |---|---|---|---|---|
 | ... | ... | ... | ... | ...x |
@@ -468,6 +481,7 @@ Compared against the generic FlagGems implementation on Moore Threads (MUSA).
 | <op> | **<value>x** |
 
 ## Files Changed
+
 - `src/flag_gems/runtime/backend/_mthreads/ops/<op>.py`: Moore Threads Triton kernel + fallback
 - `src/flag_gems/runtime/backend/_mthreads/ops/__init__.py`: Register import and `__all__`
 ```
