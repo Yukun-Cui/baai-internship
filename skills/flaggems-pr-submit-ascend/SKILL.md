@@ -171,7 +171,7 @@ Bash 脚本从 `scripts/config.sh` 读取这些变量；Python 脚本直接读�
 | `FLAGGEMS_BASE_BRANCH` | `master` |
 | `FLAGGEMS_BRANCH_PREFIX` | `pr/ascend-` |
 | `FLAGGEMS_TITLE_PREFIX` | `[KernelGen][Ascend]` |
-| `FLAGGEMS_OP_STAGE` | `alpha 5.1` |
+| `FLAGGEMS_OP_STAGE` | 空；可选，在 PR 描述中标注实际 stage |
 
 配置示例：
 
@@ -426,7 +426,7 @@ Prepare these 5 files for each Ascend operator:
     kind:
       - Math  # or Reduction/NeuralNetwork/LinearAlg/Tensor
     stages:
-      - alpha: '5.1'
+      - <stage>: '<version>'  # 按目标仓库当前规范填写
   ```
 
 ### Phase 3: Automated Validation
@@ -543,7 +543,7 @@ Add `<op>` operator Triton kernel implementation for Ascend backend. <one-line d
 - `src/flag_gems/runtime/backend/_ascend/ops/__init__.py`: Register import and `__all__`
 - `tests/test_<op_id>.py`: Accuracy tests
 - `benchmark/test_<op_id>.py`: Performance benchmarks
-- `conf/operators.yaml`: Add operator entry (kind: <kind>, stage: alpha 5.1)
+- `conf/operators.yaml`: Add operator entry (kind: <kind>)
 EOF
 )"
 ```

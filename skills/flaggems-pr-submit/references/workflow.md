@@ -131,8 +131,14 @@ def test_<op>():
   kind:
     - Math  # or Reduction/NeuralNetwork/LinearAlg/Tensor/Logic
   stages:
-    - alpha: '5.5'   # 新增算子固定值，脚本强制覆盖 worktree 自带 stage
+    - <stage>: '<version>'  # stage 沿用 worktree；版本遵循目标 CI 的动态下限
 ```
+
+提取前 fetch 所选 target 的 base 分支。`stage_policy.py` 从该 ref 的
+`tools/ci_checks/check_operators_yaml.py` 读取 `MIN_NEW_STAGE_VERSION`，不查询 release
+或从已有算子的版本猜测。提取器保留 stage 名称，只提升新增条目中过旧的版本；
+CI 未定义下限时保留原版本。`check_operator.py` 按 base 的 active/deprecated id
+区分新增和已有条目，仅对新增 id 检查该下限。
 
 ## Phase 3-4: Validation & Pre-commit
 

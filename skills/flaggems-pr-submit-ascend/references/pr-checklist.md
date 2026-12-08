@@ -31,7 +31,7 @@
 - [ ] `for` 列出对应 aten op 名
 - [ ] `labels` 必须包含 `aten` + `KernelGen`，可加 `pointwise`/`reduction` 等分类
 - [ ] `kind` 类别：`Math`/`Reduction`/`NeuralNetwork`/`LinearAlg`/`Tensor`
-- [ ] `stages` 新增算子统一用 `alpha: '5.1'`
+- [ ] `stages` 的 stage 和版本符合目标仓库当前规范
 
 ## 测试文件规范
 

@@ -8,12 +8,6 @@ device:
   gpu_ids:
   - 0
   - 1
-  - 2
-  - 3
-  - 4
-  - 5
-  - 6
-  - 7
   lock_dir: /tmp/auto_gen_gpu_locks
 flaggems_dir: /root/FlagGems
 branch_prefix: pr/

@@ -17,6 +17,8 @@ import re
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
+from backward_contract import resolve_backward_contract
+
 
 @dataclass(frozen=True)
 class NamePlan:
@@ -28,10 +30,15 @@ class NamePlan:
     impl_op_id: str
     canonical_op_id: str
     worktree_dir: str
+    backward_mode: str = "forward"
+    forward_name: str = ""
+    kernel_module: str = ""
 
     @property
     def renamed(self) -> bool:
-        return self.source_name != self.canonical_name or self.impl_name != self.canonical_name
+        return self.source_name != self.canonical_name or (
+            self.backward_mode != "autograd" and self.impl_name != self.canonical_name
+        )
 
 
 def op_id(name: str) -> str:
@@ -176,7 +183,8 @@ def build_name_plan(
             if found_source:
                 source = found_source
 
-    impl = impl_name or infer_impl_name(worktree, source)
+    contract = resolve_backward_contract(worktree, source)
+    impl = impl_name or (contract.forward_name if contract.autograd else infer_impl_name(worktree, source))
 
     return NamePlan(
         input_name=clean,
@@ -187,6 +195,9 @@ def build_name_plan(
         impl_op_id=op_id(impl),
         canonical_op_id=op_id(canonical),
         worktree_dir=worktree or str(Path(repo_dir) / ".worktrees" / f"gen-{source}"),
+        backward_mode=contract.mode,
+        forward_name=contract.forward_name if contract.autograd else "",
+        kernel_module=contract.kernel_module,
     )
 
 

@@ -211,6 +211,28 @@ aten::add.Scalar
 
 ## 工作流程
 
+### Backward 算子
+
+`ops_list.txt` 仍是一行一个任务名，例如 `baddbmm_backward`、
+`aten::_softmax_backward_data`。`_backward` 不会被解析器去掉；清单由调用方填写。
+所有后端在 backward 任务上都会自动追加 `templates/backward.md`，优先于普通前向示例。
+
+- 独立 ATen backward：按真实 schema 实现、注册和直接测试；benchmark 不设
+  `is_backward=True`，避免误测二阶梯度。
+- 无独立 ATen backward：在实际前向模块接入 `autograd.Function.apply`，反向调用 Triton；
+  `_FULL_CONFIG` 只注册前向 wrapper。YAML 的 backward id 对应 backward mark，
+  `for` 引用真实前向 ATen 注册名。
+- accuracy 用相同的输出梯度分别对 PyTorch / Gems 前向结果求输入梯度，并逐个比较；
+  benchmark 设置 backward `op_name`、`is_backward=True` 和显式前向 `gems_op`。
+  计时是复用一次未计时前向所建计算图的 `autograd.grad`，包括 autograd 开销。
+- 支持独立 backward 测试文件，也支持前向共享文件中的 backward case；已有 case
+  的函数级 mark 要迁移成 backward 名，测试命令用 `-m <backward>`。
+
+生成端与提交端共用 `skills/flaggems-pr-submit/scripts/backward_contract.py`：
+它只解析源码和 YAML，不导入 torch。CUDA 完整性检查按真实前向注册与 backward
+测试分别校验，不再要求一个虚构的 backward `_FULL_CONFIG` 条目。
+因此单独拷贝 `auto_gen/` 时也需携带该公共模块所在的提交 skill。
+
 1. **读取配置**：加载 `config.yaml` 和 `.env`
 2. **解析算子列表**：读取并解析算子列表文件
 3. **GPU 分配**：为每个算子分配可用的 GPU

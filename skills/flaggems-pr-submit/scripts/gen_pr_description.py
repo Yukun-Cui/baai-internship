@@ -25,6 +25,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from backward_contract import resolve_backward_contract
+from paths import resolve_op_names
+
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +62,10 @@ def find_benchmark_file(repo_dir: Path, op_name: str) -> Path | None:
     therefore tried first.
     """
     bare = op_name.lstrip("_")
+    if "_backward" in op_name:
+        contract = resolve_backward_contract(repo_dir, op_name)
+        path = repo_dir / contract.benchmark_file
+        return path if path.is_file() else None
     bench_file = repo_dir / "benchmark" / f"test_{bare}.py"
     if bench_file.exists():
         return bench_file
@@ -73,8 +80,10 @@ def find_benchmark_file(repo_dir: Path, op_name: str) -> Path | None:
     return None
 
 
-def benchmark_mark(op_name: str) -> str:
+def benchmark_mark(op_name: str, repo_dir=None) -> str:
     """pytest marker for this op (``underscore``-prefixed for private names)."""
+    if repo_dir is not None:
+        return resolve_op_names(repo_dir, op_name)[1]
     return f"underscore{op_name}" if op_name.startswith("_") else op_name
 
 
@@ -90,7 +99,7 @@ def run_nvidia_benchmark(repo_dir: Path, op_name: str, timeout: int = 300) -> st
     # reporting the neighbour operator's rows as this operator's performance.
     cmd = [
         "python", "-m", "pytest", str(rel),
-        "-m", benchmark_mark(op_name), "--level", "core", "-s",
+        "-m", benchmark_mark(op_name, repo_dir), "--level", "core", "-s",
     ]
     result = subprocess.run(
         cmd,
@@ -99,6 +108,8 @@ def run_nvidia_benchmark(repo_dir: Path, op_name: str, timeout: int = 300) -> st
         text=True,
         timeout=timeout,
     )
+    if result.returncode:
+        raise RuntimeError(f"benchmark failed (exit {result.returncode}): {result.stderr[-500:]}")
     return result.stdout
 
 
@@ -209,7 +220,7 @@ def main():
             bench_file = find_benchmark_file(repo_dir, op_name)
             nvidia_cmd = (
                 f"pytest {bench_file.relative_to(repo_dir)} "
-                f"-m {benchmark_mark(op_name)} --level core -s"
+                f"-m {benchmark_mark(op_name, repo_dir)} --level core -s"
                 if bench_file
                 else ""
             )
@@ -217,6 +228,12 @@ def main():
             nvidia_status = "success" if nvidia_rows else "no_data"
         except Exception as e:
             nvidia_status = f"error: {e}"
+
+    # A shared file's forward rows cannot stand in for backward performance.
+    if "_backward" in op_name:
+        nvidia_rows = [row for row in nvidia_rows
+                       if row.get("operator") == op_name.lstrip("_")
+                       or row.get("operator") == op_name]
 
     # --- Compute stats ---
     am_speedup = 0.0

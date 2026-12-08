@@ -386,6 +386,12 @@ def launch_cc(
     }
     prompt = render_template(template_path, variables)
 
+    # Shared backward rules override the ordinary forward-only examples in all
+    # backend templates. No extra instructions are injected for forward tasks.
+    if "_backward" in operator:
+        backward_template = os.path.join(os.path.dirname(__file__), "templates", "backward.md")
+        prompt += "\n\n" + render_template(backward_template, variables)
+
     # Append fixup instructions if this is a validation retry
     if fixup_prompt:
         prompt += fixup_prompt
@@ -514,6 +520,11 @@ def check_worktree_has_changes(worktree_path: str, operator: str, metax: bool = 
         op_file = os.path.join(worktree_path, "src", "flag_gems", "ops", f"{operator}.py")
     if os.path.exists(op_file):
         return True
+    if "_backward" in operator and not (metax or iluvatar or enflame or mthreads):
+        # Autograd implementations live in the forward module. A completed,
+        # committed worktree can therefore have neither <task>.py nor a diff.
+        if validate_operator is not None and validate_operator(worktree_path, operator, [])["valid"]:
+            return True
     # Also check git diff
     result = subprocess.run(
         ["git", "diff", "--name-only", "HEAD"],
@@ -1168,12 +1179,14 @@ def run(args):
                                 logger.info(f"[FIXUP] Will resume {operator} to complete missing items")
                     except Exception as e:
                         logger.warning(f"Validation failed for {operator}: {e}")
+                        validation_result = {"valid": False, "missing": [str(e)]}
 
                 success = (
                     result.get("status") == "success"
                     and result.get("accuracy_passed", False)
                     and proc.returncode == 0
                     and not needs_fixup
+                    and (validation_result is None or validation_result["valid"])
                 )
 
                 if success:

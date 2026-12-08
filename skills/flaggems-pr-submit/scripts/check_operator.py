@@ -37,6 +37,7 @@ import sys
 
 import yaml
 
+from backward_contract import resolve_backward_contract, validate_autograd_contract
 from name_plan import load_name_plan
 from paths import (
     _mark_matches,
@@ -48,6 +49,7 @@ from paths import (
     test_file_id,
     test_paths,
 )
+from stage_policy import base_operator_ids, minimum_stage_version, normalize_new_stages
 from targets import add_target_args, resolve_target
 
 COPYRIGHT_LICENSE_HEADER = """# Copyright 2026, The FlagOS Contributors.
@@ -125,6 +127,13 @@ class OperatorChecker:
         self.test_file_id = test_file_id(op_name)
         self.test_path, self.bench_path = test_paths(repo_dir, op_name)
         self.name_plan = load_name_plan(repo_dir, op_name)
+        self.backward = resolve_backward_contract(repo_dir, op_name)
+        self.registration_name = self.backward.forward_name if self.backward.autograd else op_name
+        self.registration_id = resolve_op_names(repo_dir, self.registration_name)[0]
+        if self.backward.mode != "forward":
+            self.kernel_path = os.path.join(repo_dir, "src/flag_gems/ops", f"{self.backward.kernel_module}.py")
+            self.test_path = os.path.join(repo_dir, self.backward.test_file)
+            self.bench_path = os.path.join(repo_dir, self.backward.benchmark_file)
         # 旧版错误路径（用于检测）：带前导下划线的 test__<op>.py 已不再使用。
         if self.has_leading_underscore:
             self.wrong_test_path = os.path.join(repo_dir, "tests", f"test_{op_name}.py")
@@ -182,6 +191,7 @@ class OperatorChecker:
         self.check_operators_yaml()
         self.check_test_file()
         self.check_benchmark_file()
+        self.check_backward_contract()
         self.check_code_quality()
         self.check_upstream_conflict()
         self.check_git_commit_message()
@@ -207,6 +217,17 @@ class OperatorChecker:
         self.check_yaml_text_quality()
         self.print_summary()
         return len(self.errors) == 0
+
+    def check_backward_contract(self):
+        if not self.backward.autograd:
+            return
+        section("Autograd backward 链路检查")
+        missing = validate_autograd_contract(self.repo_dir, self.backward, self.mark_id)
+        self.errors.extend(missing)
+        for message in missing:
+            fail(message)
+        if not missing:
+            ok(f"{self.op_name}: 通过前向 {self.registration_name} 验证反向链路")
 
     def check_kernel(self):
         section("Kernel 文件检查")
@@ -303,7 +324,8 @@ class OperatorChecker:
         self._kernel_jit_funcs = jit_funcs
 
         # _out 变体检测：如果导出了 xxx_out 函数，test/benchmark 中必须覆盖
-        out_funcs = [f for f in exported if f.endswith("_out")]
+        out_funcs = [f for f in exported if f.endswith("_out")
+                     and (self.backward.mode == "forward" or "backward" in f)]
         if out_funcs:
             for out_func in out_funcs:
                 self._check_out_variant_coverage(out_func)
@@ -318,7 +340,7 @@ class OperatorChecker:
         with open(self.ops_init_path, "r") as f:
             content = f.read()
 
-        import_pattern = rf"from flag_gems\.ops\.{re.escape(self.op_name)} import"
+        import_pattern = rf"from flag_gems\.ops\.{re.escape(self.backward.kernel_module)} import"
         if re.search(import_pattern, content):
             ok(f"找到 import: from flag_gems.ops.{self.op_name} import ...")
 
@@ -326,7 +348,7 @@ class OperatorChecker:
                 tree_init = ast.parse(content)
                 imported_names = []
                 for node in ast.walk(tree_init):
-                    if isinstance(node, ast.ImportFrom) and node.module == f"flag_gems.ops.{self.op_name}":
+                    if isinstance(node, ast.ImportFrom) and node.module == f"flag_gems.ops.{self.backward.kernel_module}":
                         for alias in node.names:
                             imported_names.append(alias.asname or alias.name)
                 if imported_names:
@@ -346,11 +368,11 @@ class OperatorChecker:
         all_match = re.search(r"__all__\s*=\s*\[([^\]]+)\]", content, re.DOTALL)
         if all_match:
             all_content = all_match.group(1)
-            if f'"{self.op_name}"' in all_content or f"'{self.op_name}'" in all_content:
-                ok(f'__all__ 中包含 "{self.op_name}"')
+            if f'"{self.registration_name}"' in all_content or f"'{self.registration_name}'" in all_content:
+                ok(f'__all__ 中包含 "{self.registration_name}"')
             else:
-                self.errors.append(f'__all__ 中缺少 "{self.op_name}"')
-                fail(f'__all__ 中缺少 "{self.op_name}"')
+                self.errors.append(f'__all__ 中缺少 "{self.registration_name}"')
+                fail(f'__all__ 中缺少 "{self.registration_name}"')
         else:
             self.warnings.append("未找到 __all__ 定义")
             warn("未找到 __all__ 列表")
@@ -385,7 +407,7 @@ class OperatorChecker:
             aten_counts[name] = aten_counts.get(name, 0) + 1
         for name, count in aten_counts.items():
             base = name.split(".")[0].replace("special.", "special_").lstrip("_")
-            if (base == self.op_id or base == self.op_name) and count > 1:
+            if (base == self.registration_id or base == self.registration_name) and count > 1:
                 self.errors.append(
                     f'_FULL_CONFIG 中 "{name}" 重复注册了 {count} 次'
                 )
@@ -393,41 +415,41 @@ class OperatorChecker:
 
         # 查找包含 op_name 的注册条目
         found = False
-        pattern = rf'\(\s*["\'](?:[^"\']*\.)?_?{re.escape(self.op_name)}(?:\.[^"\']*)?["\']\s*,\s*(\w+)'
+        pattern = rf'\(\s*["\'](?:[^"\']*\.)?_?{re.escape(self.registration_name)}(?:\.[^"\']*)?["\']\s*,\s*(\w+)'
         matches = re.findall(pattern, config_text)
         if matches:
             found = True
             for target_func in matches:
-                ok(f'_FULL_CONFIG 中找到 "{self.op_name}" → {target_func}')
+                ok(f'_FULL_CONFIG 中找到 "{self.registration_name}" → {target_func}')
                 # 验证映射目标不是 triton kernel
                 if hasattr(self, "_kernel_jit_funcs") and target_func in self._kernel_jit_funcs:
                     self.errors.append(
-                        f"_FULL_CONFIG 中 {self.op_name} 映射到了 triton kernel '{target_func}'"
-                        f"，应映射到 wrapper 函数 '{self.op_name}'"
+                        f"_FULL_CONFIG 中 {self.registration_name} 映射到了 triton kernel '{target_func}'"
+                        f"，应映射到 wrapper 函数 '{self.registration_name}'"
                     )
                     fail(f"  映射目标 '{target_func}' 是 triton kernel! 应映射到 wrapper 函数")
 
         if not found:
             # 尝试匹配函数名在右侧（如 ("digamma", special_psi)）
-            func_pattern = rf'\(\s*["\'][^"\']+["\']\s*,\s*{re.escape(self.op_name)}\s*[,)]'
+            func_pattern = rf'\(\s*["\'][^"\']+["\']\s*,\s*{re.escape(self.registration_name)}\s*[,)]'
             if re.search(func_pattern, config_text):
                 found = True
-                ok(f'_FULL_CONFIG 中找到 "{self.op_name}" (右侧函数名)')
+                ok(f'_FULL_CONFIG 中找到 "{self.registration_name}" (右侧函数名)')
 
         if not found:
             # 尝试更宽松的匹配
-            if f'"{self.op_name}"' in config_text or f"'{self.op_name}'" in config_text:
+            if f'"{self.registration_name}"' in config_text or f"'{self.registration_name}'" in config_text:
                 found = True
-                ok(f'_FULL_CONFIG 中找到 "{self.op_name}" 注册')
-            elif self.op_name.startswith("special_"):
-                dot_name = self.op_name.replace("special_", "special.", 1)
+                ok(f'_FULL_CONFIG 中找到 "{self.registration_name}" 注册')
+            elif self.registration_name.startswith("special_"):
+                dot_name = self.registration_name.replace("special_", "special.", 1)
                 if f'"{dot_name}"' in config_text or f"'{dot_name}'" in config_text:
                     found = True
                     ok(f'_FULL_CONFIG 中找到 "{dot_name}" 注册')
 
         if not found:
-            self.errors.append(f"_FULL_CONFIG 中缺少 {self.op_name} 注册")
-            fail(f"_FULL_CONFIG 中未找到 {self.op_name} 的注册条目")
+            self.errors.append(f"_FULL_CONFIG 中缺少 {self.registration_name} 注册")
+            fail(f"_FULL_CONFIG 中未找到 {self.registration_name} 的注册条目")
 
         # aten name 格式验证: special.* 算子必须用 "special.xxx" 而非 "special_xxx"
         if config_match:
@@ -438,7 +460,7 @@ class OperatorChecker:
             # 只报告与当前算子直接相关的
             for bad_name in bad_special:
                 bad_base = bad_name.split(".")[0]  # "special_i1.out" → "special_i1"
-                if bad_base == self.op_name or bad_base == self.op_id:
+                if bad_base == self.registration_name or bad_base == self.registration_id:
                     correct_name = bad_name.replace("special_", "special.", 1)
                     self.errors.append(
                         f'_FULL_CONFIG 中 aten name "{bad_name}" 格式错误，'
@@ -510,6 +532,17 @@ class OperatorChecker:
                 self.errors.append(f"operators.yaml 条目缺少字段: {field}")
                 fail(f"  缺少字段: {field}")
 
+        try:
+            minimum = minimum_stage_version(self.repo_dir, self.upstream_ref)
+            stages = normalize_new_stages(found.get("stages"), None)
+            if minimum is not None and self.op_id not in base_operator_ids(self.repo_dir, self.upstream_ref):
+                if normalize_new_stages(stages, minimum) != stages:
+                    raise ValueError(f"新增算子的 stage 版本不得低于目标 CI 要求的 {'.'.join(map(str, minimum))}")
+        except (ValueError, SyntaxError) as error:
+            message = f"operators.yaml stage 检查失败: {error}"
+            self.errors.append(message)
+            fail(message)
+
         # 检查 description 不是模板占位符
         desc = found.get("description", "")
         if desc and ("Computes the " + self.op_name + " operation" in desc
@@ -554,10 +587,10 @@ class OperatorChecker:
         if os.path.isfile(self.top_init_path):
             with open(self.top_init_path) as f:
                 top_init = f.read()
-            if re.search(rf'\(\s*"[^"]*"\s*,\s*{re.escape(self.op_name)}\s*[,)]', top_init):
+            if re.search(rf'\(\s*["\'][^"\']*["\']\s*,\s*{re.escape(self.registration_name)}\s*[,)]', top_init):
                 for_in_config = True
         for_list = found.get("for", [])
-        if for_list and self.op_name not in for_list and not for_in_config:
+        if for_list and self.registration_name not in for_list and not for_in_config:
             self.warnings.append(
                 f"operators.yaml for 字段中未包含 '{self.op_name}'（aten op 原始名称应保留下划线）"
             )
@@ -1023,7 +1056,7 @@ class OperatorChecker:
                 text=True,
                 cwd=self.repo_dir,
             )
-            if result.returncode == 0:
+            if result.returncode == 0 and not self.backward.autograd:
                 self.errors.append(f"算子 {self.op_name} 已存在于上游 {ref}")
                 fail(f"算子已存在于上游! 不应提交此 PR")
                 return
@@ -1149,11 +1182,20 @@ class OperatorChecker:
                     aten_name, func_name = m.groups()
                     # 该算子的注册：func_name 匹配 op_name 或 op_id（含 inplace 后缀）
                     base_func = func_name.rstrip("_")
-                    if base_func == self.op_name or base_func == self.op_id or func_name == self.op_name:
+                    if base_func == self.registration_name or base_func == self.registration_id or func_name == self.registration_name:
                         config_aten.add(aten_name)
 
         if not config_aten:
             warn("_FULL_CONFIG 中未找到该算子注册，跳过一致性检查")
+            return
+
+        if self.backward.autograd:
+            if not yaml_for <= config_aten:
+                message = f"backward YAML 'for' 必须指向真实前向注册: {yaml_for - config_aten}"
+                self.errors.append(message)
+                fail(message)
+            else:
+                ok(f"backward YAML 引用前向注册: {yaml_for}")
             return
 
         # 比较：yaml 'for' 与 _FULL_CONFIG 均为 aten name
@@ -1268,9 +1310,9 @@ class OperatorChecker:
             spec.loader.exec_module(anti_hack)
 
             sys.path.insert(0, os.path.join(self.repo_dir, "src"))
-            op_module = importlib.import_module(f"flag_gems.ops.{self.op_name}")
+            op_module = importlib.import_module(f"flag_gems.ops.{self.backward.kernel_module}")
 
-            wrapper_func = getattr(op_module, self.op_name, None)
+            wrapper_func = getattr(op_module, self.registration_name, None)
             if wrapper_func is None:
                 warn(f"无法导入 wrapper 函数 '{self.op_name}'，跳过 Layer 2")
                 return
@@ -1357,7 +1399,11 @@ class OperatorChecker:
             ]
 
             if len(op_files) > 1:
-                other_ops = [f for f in op_files if self.op_name not in f]
+                if self.backward.autograd:
+                    allowed = {f"src/flag_gems/ops/{self.backward.kernel_module}.py"}
+                    other_ops = [f for f in op_files if f not in allowed]
+                else:
+                    other_ops = [f for f in op_files if self.op_name not in f]
                 if other_ops:
                     self.errors.append(
                         f"PR 包含多个算子文件: {op_files}。每个 PR 只能提交一个算子"
@@ -1386,6 +1432,8 @@ class OperatorChecker:
             plan.source_op_id,
             plan.impl_op_id,
         ]:
+            if self.backward.autograd and token in {plan.impl_name, plan.impl_op_id}:
+                continue
             if token and token not in stale_tokens:
                 stale_tokens.append(token)
 
@@ -1404,10 +1452,12 @@ class OperatorChecker:
             os.path.join(self.repo_dir, "tests", f"test_{plan.impl_op_id}.py"),
             os.path.join(self.repo_dir, "benchmark", f"test_{plan.impl_op_id}.py"),
         ]
+        if self.backward.autograd:
+            old_paths = old_paths[:3]
         # 测试/benchmark 文件名去前导下划线后，"旧名"路径可能正好等于最终要用的
         # 共享文件（如 impl `_a` → 旧路径 test_a.py，而规范名 `a` 的文件也是
         # test_a.py）。那不是残留，排除掉，否则必然误报。
-        final_paths = {self.test_path, self.bench_path}
+        final_paths = {self.test_path, self.bench_path, self.kernel_path}
 
         stale_found = False
         for old_path in old_paths:
@@ -1622,7 +1672,7 @@ class OperatorChecker:
             warn(f"未找到 worktree 目录（gen-{self.op_name}），跳过一致性检查")
             return
 
-        wt_kernel = os.path.join(worktree_dir, "src", "flag_gems", "ops", f"{self.op_name}.py")
+        wt_kernel = os.path.join(worktree_dir, "src", "flag_gems", "ops", f"{self.backward.kernel_module}.py")
         pr_kernel = self.kernel_path
 
         if os.path.isfile(wt_kernel) and os.path.isfile(pr_kernel):
@@ -1786,6 +1836,8 @@ class OperatorChecker:
             )
             # allowed_ids：op_name / yaml id 允许值（保留前导下划线）
             allowed_ids = {expected_variant} if is_real_variant else {self.op_id}
+            if self.backward.autograd:
+                allowed_ids = {self.op_id}
 
             # pytest marker 名不能以下划线开头：前导下划线 id 的 mark 用 "underscore" 前缀替代。
             def _id_to_mark(_id):
@@ -2266,11 +2318,11 @@ class OperatorChecker:
 
     def get_changed_files(self):
         files = [
-            f"src/flag_gems/ops/{self.op_name}.py",
+            os.path.relpath(self.kernel_path, self.repo_dir),
             "src/flag_gems/ops/__init__.py",
             "src/flag_gems/__init__.py",
-            f"tests/test_{self.test_file_id}.py",
-            f"benchmark/test_{self.test_file_id}.py",
+            os.path.relpath(self.test_path, self.repo_dir),
+            os.path.relpath(self.bench_path, self.repo_dir),
             "conf/operators.yaml",
         ]
         return [f for f in files if os.path.isfile(os.path.join(self.repo_dir, f))]

@@ -38,7 +38,7 @@ Test command: `pytest benchmark/test_<op>.py --level core`
 - `benchmark/test_<op>.py`: Performance benchmark
 - `src/flag_gems/ops/__init__.py`: Register import and `__all__`
 - `src/flag_gems/__init__.py`: Register to `_FULL_CONFIG`
-- `conf/operators.yaml`: Add operator entry (kind: <kind>, stage: alpha 5.5)
+- `conf/operators.yaml`: Add operator entry (kind: <kind>)
 EOF
 )"
 ```

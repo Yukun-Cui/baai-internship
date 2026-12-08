@@ -11,7 +11,7 @@ Usage:
     FLAGGEMS_SUMMARY_JSON  auto_gen benchmark 结果 summary.json 路径
     FLAGGEMS_ASCEND_OPS    Ascend kernel 目录（仓库内相对路径）
     FLAGGEMS_TITLE_PREFIX  PR 标题前缀，默认 [KernelGen][Ascend]
-    FLAGGEMS_OP_STAGE      operators.yaml 的 stage 标注，默认 alpha 5.1
+    FLAGGEMS_OP_STAGE      可选的 operators.yaml stage 标注，默认不在 PR 描述中标注
 """
 import argparse
 import json
@@ -21,7 +21,7 @@ import sys
 DEFAULT_SUMMARY = os.environ.get("FLAGGEMS_SUMMARY_JSON", "")
 ASCEND_OPS = os.environ.get("FLAGGEMS_ASCEND_OPS", "src/flag_gems/runtime/backend/_ascend/ops")
 TITLE_PREFIX = os.environ.get("FLAGGEMS_TITLE_PREFIX", "[KernelGen][Ascend]")
-OP_STAGE = os.environ.get("FLAGGEMS_OP_STAGE", "alpha 5.1")
+OP_STAGE = os.environ.get("FLAGGEMS_OP_STAGE", "")
 
 
 def load_benchmark(summary_path, op):
@@ -66,6 +66,7 @@ def format_table(items):
 
 def format_full_pr(op, items, notes):
     table = format_table(items)
+    stage_note = f" (stage: {OP_STAGE})" if OP_STAGE else ""
 
     desc = op.replace("_", " ")
 
@@ -87,7 +88,7 @@ Add `{op}` operator Triton kernel implementation for the Ascend backend. {notes 
 - `{ASCEND_OPS}/__init__.py`: Register import and `__all__`
 - `tests/test_{op}.py`: Accuracy tests
 - `benchmark/test_{op}.py`: Performance benchmarks
-- `conf/operators.yaml`: Add operator entry (stage: {OP_STAGE})"""
+- `conf/operators.yaml`: Add operator entry{stage_note}"""
 
     return body
 

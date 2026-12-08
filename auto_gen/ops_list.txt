@@ -2,25 +2,30 @@
 # Format: one operator per line
 # Supports: 'round', 'aten::round', 'aten::round.Tensor'
 # The script will automatically strip 'aten::' prefix and overload suffixes
+# Backward tasks keep their backward name (e.g. baddbmm_backward).
+# With a real ATen backward schema, generate that operator directly.
+# Otherwise implement autograd on the forward wrapper; do not invent an ATen schema.
+# Tests/benchmarks must use the backward task's pytest mark; autograd benchmarks
+# use the forward callables, explicit gems_op, and is_backward=True.
+# Add the batch's operator names below, one per line.
 
-quantize_per_channel
-quantize_per_tensor
-quantize_per_tensor_dynamic
-quantized_batch_norm
-quantized_gru_cell
-quantized_lstm_cell
-quantized_max_pool1d
-quantized_max_pool2d
-quantized_max_pool3d
-quantized_rnn_relu_cell
-quantized_rnn_tanh_cell
-put
-put_
-row_indices
-row_indices_copy
-row_stack
-rsub
-slice_copy
-slogdet
-smm
-_stack
+lift_fresh_backward
+linalg_cholesky_ex_backward
+linalg_cross_backward
+linalg_eig_backward
+linalg_householder_product_backward
+linalg_inv_ex_backward
+linalg_lstsq_backward
+linalg_lu_backward
+linalg_lu_factor_ex_backward
+linalg_lu_solve_backward
+linalg_matrix_exp_backward
+linalg_matrix_sqrth_backward
+linalg_pinv_backward
+linalg_polar_backward
+linalg_qr_backward
+linalg_solve_triangular_backward
+linalg_vector_norm_backward
+log_backward
+log_normal_backward_
+log_sigmoid_forward_backward

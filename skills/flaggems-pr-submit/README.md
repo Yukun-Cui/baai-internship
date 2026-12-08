@@ -14,6 +14,7 @@ FlagGems 算子 PR 提交 skill，用于把 KernelGen/worktree 生成的单个�
 
 1. 创建干净分支：基于 `upstream/infra-ci` 创建 `pr/<op>` 分支。
 2. 提取代码：`extract_from_worktree.py` 从 `.worktrees/gen-<op>` 提取 kernel、test、benchmark、`ops/__init__.py`、顶层 `__init__.py` 和 `conf/operators.yaml`。
+   YAML 保留 worktree 的 stage 名称；新增条目的版本下限读取已 fetch 的目标 base CI 中的 `MIN_NEW_STAGE_VERSION`，不固定阶段或版本号。
 3. 统一命名：`name_plan.py` 区分 `source_name`、`impl_name`、`canonical_name`，必要时把文件名、wrapper、mark、benchmark `op_name`、yaml 和注册项都机械迁移到规范名。
 4. 提交前门禁：`check_operator.py --strict` 检查注册一致性、yaml 唯一性、命名残留、dtype、benchmark、anti-hack、单算子 PR、上游冲突等。
 5. 本地验证：`submit_operator.py` 运行 pre-commit、pytest correctness 和 core benchmark。
@@ -57,11 +58,16 @@ python /path/to/flaggems-pr-submit/scripts/submit_operator.py <op> \
 | `scripts/name_plan.py` | 生成 source/impl/canonical 命名计划，并写入 `.name_plan/<op>.json` |
 | `scripts/extract_from_worktree.py` | 从生成 worktree 提取 6 个提交文件，并做规范名迁移 |
 | `scripts/check_operator.py` | 提交前严格检查，覆盖注册、yaml、测试、benchmark、anti-hack、旧名残留等 |
+| `scripts/stage_policy.py` | 读取目标 base CI 的 stage 版本下限，与 CI 一样区分新增和已有 id |
 | `scripts/gen_pr_description.py` | 解析 benchmark 输出，生成 PR 描述所需 JSON |
 | `scripts/submit_operator.py` | 一站式提交入口，串行执行检查、测试、benchmark、commit、push、创建 PR |
 | `scripts/pr_gate_check.sh` | PR gate 辅助检查脚本 |
 
 ## 注意事项
+
+- Backward 算子支持独立 ATen backward 和前向 autograd 两条路径，详见
+  [backward 规则](references/backward.md)。无独立 backward 时，CLI 仍传 backward
+  任务名，脚本提取实际前向模块、保留前向 wrapper/注册，并按 backward mark 跑测试与计时。
 
 - 每个 PR 只提交一个 aten 算子。
 - 不要手动跳过 `submit_operator.py` 的中间步骤；失败后先修复，再重新运行。

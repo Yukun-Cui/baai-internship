@@ -15,19 +15,20 @@
 """
 
 import argparse
+import ast
 import os
 import re
 import sys
 
 import yaml
 
+from backward_contract import _scope, marked_functions, resolve_backward_contract
 from name_plan import build_name_plan, write_name_plan
 from paths import id_to_mark, resolve_op_names, test_file_id
+from stage_policy import base_operator_ids, minimum_stage_version, normalize_new_stages
+from targets import add_target_args, resolve_target
 
 DEFAULT_REPO = "/root/FlagGems"
-# 新增 KernelGen 算子统一的 operators.yaml stages（Review Hygiene Rule 8）。
-# 所有新插入条目强制用这个值，不沿用 worktree yaml 里的 stage。
-DEFAULT_STAGES = [{"alpha": "5.5"}]
 COPYRIGHT_LICENSE_HEADER = """# Copyright 2026, The FlagOS Contributors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -172,6 +173,15 @@ def find_test_function(op, worktree):
     """
     tests_dir = os.path.join(worktree, "tests")
     op_id = get_op_id(op)
+    if "_backward" in op:
+        contract = resolve_backward_contract(worktree, op)
+        path = os.path.join(worktree, contract.test_file)
+        if os.path.isfile(path):
+            with open(path) as f:
+                content = f.read()
+            selected = list(marked_functions(ast.parse(content), op_id))
+            if selected:
+                return path, content, selected[0].name
 
     # Worktree generators sometimes keep the leading underscore on both the test
     # function name and the pytest mark (e.g. ``test__cslt_compress`` /
@@ -693,7 +703,7 @@ def merge_into_existing(existing, header_lines, new_body, label):
     return merged, len(kept_blocks)
 
 
-def write_or_append(dst, header_lines, body, label, dry_run):
+def write_or_append(dst, header_lines, body, label, dry_run, backward_mark=None):
     """写入新文件，或在文件已存在时把 body 续写进去。"""
     new_content = "\n".join(header_lines) + f"{body}\n"
 
@@ -710,8 +720,29 @@ def write_or_append(dst, header_lines, body, label, dry_run):
     with open(dst) as f:
         existing = f.read()
 
+    replaced = 0
+    if backward_mark:
+        # Backward mark/config migration may update an existing case. Replace
+        # only functions selected by the new backward mark; preserve neighbours.
+        old_nodes = {n.name: n for n in ast.parse(existing).body
+                     if isinstance(n, ast.FunctionDef)}
+        lines = existing.splitlines(keepends=True)
+        edits = []
+        for node in marked_functions(ast.parse(body), backward_mark):
+            old = old_nodes.get(node.name)
+            if old is None:
+                continue
+            start = min([old.lineno] + [d.lineno for d in old.decorator_list]) - 1
+            block = extract_function_block(body, node.name)
+            if block and "".join(lines[start:old.end_lineno]).strip() != block.strip():
+                edits.append((start, old.end_lineno, block.rstrip() + "\n"))
+        for start, end, block in sorted(edits, reverse=True):
+            lines[start:end] = [block]
+            replaced += 1
+        existing = "".join(lines)
+
     merged, added = merge_into_existing(existing, header_lines, body, label)
-    if added == 0:
+    if added == 0 and not replaced:
         warn(f"{dst} 已存在且无新内容可追加（全部为同名定义），保持原样")
         return
 
@@ -723,13 +754,37 @@ def write_or_append(dst, header_lines, body, label, dry_run):
         ok(f"已追加 {added} 个代码块到已存在文件: {dst}")
 
 
-def extract_test(op, worktree, repo, dry_run):
+def referenced_imports(source, generated):
+    """Keep imports of reused forward benchmark classes and test helpers."""
+    tree = ast.parse(generated)
+    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    imported = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imported.update(a.asname or a.name.split(".")[0] for a in node.names)
+    result = []
+    for node in ast.parse(source).body:
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        aliases = [a for a in node.names if (a.asname or a.name.split(".")[0]) in used - imported]
+        if not aliases:
+            continue
+        if isinstance(node, ast.ImportFrom):
+            statement = ast.ImportFrom(module=node.module, names=aliases, level=node.level)
+        else:
+            statement = ast.Import(names=aliases)
+        result.append(ast.unparse(statement))
+        imported.update(a.asname or a.name.split(".")[0] for a in aliases)
+    return result
+
+
+def extract_test(op, worktree, repo, dry_run, relative_dst=None):
     section("Step 2: Test 文件")
     op_id = get_op_id(op)  # 读取 worktree 用（生成名，无冲突）
     # 测试文件名始终去掉前导下划线：`a` 与 `_a` 共用 tests/test_a.py，
     # 文件内靠各自的 mark 区分（见 paths.test_file_id）。
     file_op_id = resolve_op_names(repo, op)[0]
-    dst = os.path.join(repo, f"tests/test_{test_file_id(op)}.py")
+    dst = os.path.join(repo, relative_dst or f"tests/test_{test_file_id(op)}.py")
 
     fpath, content, func_name = find_test_function(op, worktree)
     if not fpath:
@@ -899,8 +954,12 @@ def extract_test(op, worktree, repo, dry_run):
     for line in extra_import_lines:
         header_lines.append(line)
     header_lines += ["", "from . import accuracy_utils as utils", "", ""]
+    if "_backward" in op:
+        header_lines.extend(referenced_imports(content, "\n".join(header_lines) + combined_blocks))
+        header_lines.extend(["", ""])
 
-    write_or_append(dst, header_lines, combined_blocks, "测试文件", dry_run)
+    write_or_append(dst, header_lines, combined_blocks, "测试文件", dry_run,
+                    backward_mark=resolved_mark if "_backward" in op else None)
 
 
 # ---------------------------------------------------------------------------
@@ -912,6 +971,12 @@ def find_benchmark_code(op, worktree):
     """Find benchmark code for the operator in worktree."""
     op_id = get_op_id(op)
     bench_dir = os.path.join(worktree, "benchmark")
+    if "_backward" in op:
+        contract = resolve_backward_contract(worktree, op)
+        path = os.path.join(worktree, contract.benchmark_file)
+        if os.path.isfile(path):
+            with open(path) as f:
+                return path, f.read()
 
     # Search both the stripped id and the raw underscore-prefixed op, because the
     # worktree generator may keep the leading underscore in mark/op_name.
@@ -1003,6 +1068,18 @@ def extract_benchmark_block(content, op, source_file):
         test_patterns.append(rf"def test_(?:perf_)?{re.escape(name)}(?:_\w+)?\b")
 
     captured_test_names = set()
+    if "_backward" in op:
+        # Existing backward cases sometimes still have a forward function name.
+        # Their function-level backward mark is the ownership boundary.
+        for node in marked_functions(ast.parse(content), op_id):
+            block = extract_function_block(content, node.name)
+            if block:
+                blocks.append(("test", block))
+                captured_test_names.add(node.name)
+                for cls_name in re.findall(r"(\w*Benchmark)\s*\(", block):
+                    cls_block = extract_function_block(content, cls_name)
+                    if cls_block and not any(b == cls_block for _, b in blocks):
+                        blocks.insert(0, ("class", cls_block))
     for pat in test_patterns:
         for i, line in enumerate(lines):
             m = re.search(pat, line)
@@ -1022,6 +1099,14 @@ def extract_benchmark_block(content, op, source_file):
         list_entry = _find_list_entry(lines, op_id, source_file)
         if list_entry:
             blocks.append(("list_entry", list_entry))
+
+    if blocks and "_backward" in op:
+        # Reused forward classes can refer to normally named input_fn/helpers,
+        # including names passed as keyword values rather than called here.
+        for node in _scope(ast.parse(content), op_id).body:
+            block = extract_function_block(content, node.name)
+            if block and not any(b == block for _, b in blocks):
+                blocks.insert(0, ("class" if isinstance(node, ast.ClassDef) else "helper", block))
 
     if blocks:
         block_text = "\n".join(b for _, b in blocks if isinstance(b, str))
@@ -1263,11 +1348,11 @@ def test_{op_id}():
     return content
 
 
-def extract_benchmark(op, worktree, repo, dry_run):
+def extract_benchmark(op, worktree, repo, dry_run, relative_dst=None):
     section("Step 3: Benchmark 文件")
     op_id = get_op_id(op)  # 读取 worktree 用（生成名，无冲突）
     # benchmark 文件名同 test：始终去掉前导下划线，`a` 与 `_a` 共用一个文件。
-    dst = os.path.join(repo, f"benchmark/test_{test_file_id(op)}.py")
+    dst = os.path.join(repo, relative_dst or f"benchmark/test_{test_file_id(op)}.py")
 
     fpath, content = find_benchmark_code(op, worktree)
     if not fpath:
@@ -1328,10 +1413,16 @@ def extract_benchmark(op, worktree, repo, dry_run):
     if not bench_content:
         fatal("无法生成 benchmark 文件内容")
 
+    if "_backward" in op:
+        imports = referenced_imports(content, bench_content)
+        if imports:
+            bench_content = "\n".join(imports) + "\n" + bench_content
+
     bench_header, bench_body = _split_header_and_body(bench_content)
     write_or_append(
         dst, bench_header.split("\n"), "\n" + bench_body.strip("\n"),
         "benchmark", dry_run,
+        backward_mark=resolve_op_names(repo, op)[1] if "_backward" in op else None,
     )
 
 
@@ -1563,11 +1654,11 @@ def insert_full_config(op, worktree, repo, dry_run):
     for i, line in enumerate(repo_lines):
         if "_FULL_CONFIG" in line and "=" in line:
             config_start = i
-        if config_start and line.strip() == ")":
+        if config_start is not None and line.strip() == ")":
             config_end = i
             break
 
-    if not config_start or not config_end:
+    if config_start is None or config_end is None:
         fatal("未找到 _FULL_CONFIG 定义")
 
     # Insert each entry (deduplicate: track inserted aten names)
@@ -1615,8 +1706,14 @@ def insert_full_config(op, worktree, repo, dry_run):
 # ---------------------------------------------------------------------------
 
 
-def insert_operators_yaml(op, worktree, repo, dry_run):
+def insert_operators_yaml(op, worktree, repo, dry_run, forward_name=None, upstream_ref=None):
     section("Step 6: operators.yaml")
+    try:
+        minimum = minimum_stage_version(repo, upstream_ref)
+    except (ValueError, SyntaxError) as error:
+        fatal(str(error))
+    if minimum is not None:
+        ok(f"目标 CI 新算子 stage 最低版本: {'.'.join(map(str, minimum))}")
     # yaml id 用 resolve_op_names：冲突场景保留前导下划线（与 API 一致）。
     op_id = resolve_op_names(repo, op)[0]
     repo_yaml = os.path.join(repo, "conf/operators.yaml")
@@ -1624,17 +1721,19 @@ def insert_operators_yaml(op, worktree, repo, dry_run):
 
     with open(repo_yaml) as f:
         repo_data = yaml.safe_load(f)
+    with open(wt_yaml) as f:
+        wt_data = yaml.safe_load(f)
+    base_ids = base_operator_ids(repo, upstream_ref) if upstream_ref and minimum is not None else set()
 
     # Check if already exists
     existing_ids = [o.get("id") for o in repo_data.get("ops", [])]
+    entry = next((o for o in repo_data.get("ops", []) if o.get("id") == op_id), {})
     if op_id in existing_ids:
         ok(f"operators.yaml 已包含 id: {op_id}")
         # Still check inplace split below
     else:
         # Try to get entry from worktree yaml
         entry = None
-        with open(wt_yaml) as f:
-            wt_data = yaml.safe_load(f)
         for wt_op in wt_data.get("ops", []):
             wt_name = wt_op.get("name", wt_op.get("id", ""))
             if wt_name == op or wt_name == op_id:
@@ -1647,11 +1746,10 @@ def insert_operators_yaml(op, worktree, repo, dry_run):
         if not entry:
             entry = {
                 "id": op_id,
-                "description": f"Triton kernel implementation for {op}.\n",
-                "for": [op],
+                "description": f"Triton {'autograd backward' if forward_name else 'kernel'} implementation for {op}.\n",
+                "for": [forward_name or op],
                 "labels": ["aten", "KernelGen"],
                 "kind": ["Math"],
-                "stages": DEFAULT_STAGES,
             }
             warn(f"worktree yaml 无此算子，使用默认条目（description 需人工补充）")
         else:
@@ -1670,7 +1768,7 @@ def insert_operators_yaml(op, worktree, repo, dry_run):
         if inplace_items and non_inplace_items:
             warn(f"检测到 for 列表同时包含 inplace 和非 inplace: {for_list}，自动拆分")
             entry["for"] = non_inplace_items
-            _insert_yaml_entry(entry, repo_yaml, op_id, existing_ids, dry_run)
+            _insert_yaml_entry(entry, repo_yaml, op_id, existing_ids, dry_run, minimum, base_ids)
             # Create separate inplace entry
             inplace_entry = dict(entry)
             inplace_id = op_id + "_"
@@ -1678,10 +1776,10 @@ def insert_operators_yaml(op, worktree, repo, dry_run):
             inplace_entry["description"] = f"The in-place version of `{op_id}()`."
             inplace_entry["for"] = inplace_items
             if inplace_id not in existing_ids:
-                _insert_yaml_entry(inplace_entry, repo_yaml, inplace_id, existing_ids, dry_run)
+                _insert_yaml_entry(inplace_entry, repo_yaml, inplace_id, existing_ids, dry_run, minimum, base_ids)
                 ok(f"已拆分 inplace 变体为独立条目: id={inplace_id}")
         else:
-            _insert_yaml_entry(entry, repo_yaml, op_id, existing_ids, dry_run)
+            _insert_yaml_entry(entry, repo_yaml, op_id, existing_ids, dry_run, minimum, base_ids)
 
     # Check _FULL_CONFIG for inplace variant not in yaml
     wt_init = os.path.join(worktree, "src/flag_gems/__init__.py")
@@ -1698,15 +1796,20 @@ def insert_operators_yaml(op, worktree, repo, dry_run):
                     current_data = yaml.safe_load(f)
                 current_ids = [o.get("id") for o in current_data.get("ops", [])]
                 if inplace_id not in current_ids:
+                    source_entry = next(
+                        (wt_op for wt_op in wt_data.get("ops", [])
+                         if wt_op.get("name", wt_op.get("id")) in (inplace_op, inplace_id)),
+                        entry,
+                    )
                     inplace_entry = {
                         "id": inplace_id,
                         "description": f"The in-place version of `{op_id}()`.",
                         "for": [inplace_op],
                         "labels": ["aten", "KernelGen"],
                         "kind": ["Math"],
-                        "stages": DEFAULT_STAGES,
+                        "stages": source_entry.get("stages"),
                     }
-                    _insert_yaml_entry(inplace_entry, repo_yaml, inplace_id, current_ids, dry_run)
+                    _insert_yaml_entry(inplace_entry, repo_yaml, inplace_id, current_ids, dry_run, minimum, base_ids)
                     ok(f"_FULL_CONFIG 注册了 inplace 变体，已生成独立 yaml 条目: {inplace_id}")
 
     # Insert sibling overload entries (e.g. ``_conj_physical_out`` with
@@ -1739,12 +1842,11 @@ def insert_operators_yaml(op, worktree, repo, dry_run):
                 if "KernelGen" not in labels:
                     labels.append("KernelGen")
                     sib_entry["labels"] = labels
-                # stages 由 _insert_yaml_entry 统一强制为 DEFAULT_STAGES
                 # refresh cur_ids for ordering against just-inserted siblings
                 with open(repo_yaml) as f:
                     cur_data = yaml.safe_load(f)
                 cur_ids = [o.get("id") for o in cur_data.get("ops", [])]
-                _insert_yaml_entry(sib_entry, repo_yaml, wt_id, cur_ids, dry_run)
+                _insert_yaml_entry(sib_entry, repo_yaml, wt_id, cur_ids, dry_run, minimum, base_ids)
                 ok(f"已插入 sibling 变体 yaml 条目: id={wt_id}")
 
 
@@ -1763,11 +1865,18 @@ def _detect_yaml_indent(yaml_lines):
     return 0
 
 
-def _insert_yaml_entry(entry, repo_yaml, entry_id, existing_ids, dry_run):
+def _insert_yaml_entry(entry, repo_yaml, entry_id, existing_ids, dry_run, minimum=None, base_ids=()):
     """Insert a single yaml entry in alphabetical order."""
     if entry_id in existing_ids:
         ok(f"yaml 已包含 id: {entry_id}，跳过")
         return
+
+    try:
+        stages = normalize_new_stages(entry.get("stages"), None if entry_id in base_ids else minimum)
+    except ValueError as error:
+        fatal(f"yaml 条目 {entry_id}: {error}")
+    if stages != entry.get("stages"):
+        warn(f"yaml 条目 {entry_id} 的 stage 版本按目标 CI 下限更新: {stages}")
 
     with open(repo_yaml) as f:
         yaml_lines = f.readlines()
@@ -1810,16 +1919,10 @@ def _insert_yaml_entry(entry, repo_yaml, entry_id, existing_ids, dry_run):
     new_lines.append(f"{field}kind:\n")
     for kind in entry.get("kind", ["Math"]):
         new_lines.append(f"{item}- {kind}\n")
-    # 新增 KernelGen 算子的 stages 一律写 alpha: '5.5'（Review Hygiene Rule 8）。
-    # 这里强制覆盖而非沿用 worktree yaml：生成器给出的 stage 往往是旧版本号或
-    # 过于乐观的 stable/1.0，而所有新算子对外都只承诺 alpha 语义。
+    # 保留 stage 名称，版本遵循目标仓库 CI 的新算子下限。
     new_lines.append(f"{field}stages:\n")
-    wt_stages = entry.get("stages")
-    if wt_stages and wt_stages != DEFAULT_STAGES:
-        warn(f"worktree yaml stages={wt_stages} 已覆盖为 {DEFAULT_STAGES}")
-    for s in DEFAULT_STAGES:
-        for k, v in s.items():
-            new_lines.append(f"{item}- {k}: '{v}'\n")
+    for line in yaml.safe_dump(stages, sort_keys=False).splitlines():
+        new_lines.append(f"{item}{line}\n")
 
     yaml_lines[insert_line:insert_line] = new_lines
     ok(f"yaml 插入 id: {entry_id} 在行 {insert_line + 1}")
@@ -1857,7 +1960,7 @@ def _replace_tokens(content, plan):
     return result
 
 
-def canonicalize_extracted_files(plan, repo, dry_run):
+def canonicalize_extracted_files(plan, repo, dry_run, extra_files=()):
     """Rename generated source-name files and contents to the canonical name."""
     if not plan.renamed:
         return
@@ -1874,6 +1977,7 @@ def canonicalize_extracted_files(plan, repo, dry_run):
         "src/flag_gems/__init__.py",
         "conf/operators.yaml",
     ]
+    source_files.extend(path for path in extra_files if path not in source_files)
 
     for relpath in source_files:
         full = os.path.join(repo, relpath)
@@ -2054,7 +2158,10 @@ def main():
     parser.add_argument("--impl-name", help="worktree 内部 wrapper/pytest mark/benchmark op_name")
     parser.add_argument("--worktree-dir", help="显式指定 worktree 源目录（覆盖默认 repo-dir/.worktrees/gen-<op>）")
     parser.add_argument("--dry-run", action="store_true", help="只预览不写入")
+    add_target_args(parser)
     args = parser.parse_args()
+    target = resolve_target(args)
+    upstream_ref = f"{target.upstream_remote}/{target.base}"
 
     repo = os.path.abspath(args.repo_dir)
     plan = build_name_plan(
@@ -2085,20 +2192,40 @@ def main():
     if not os.path.isdir(worktree):
         fatal(f"worktree 不存在: {worktree}")
 
-    extract_kernel(source_op, worktree, repo, args.dry_run)
-    extract_test(impl_op, worktree, repo, args.dry_run)
-    extract_benchmark(impl_op, worktree, repo, args.dry_run)
-    insert_ops_init(source_op, worktree, repo, args.dry_run)
-    insert_full_config(impl_op, worktree, repo, args.dry_run)
-    insert_operators_yaml(impl_op, worktree, repo, args.dry_run)
-    insert_tune_configs(source_op, worktree, repo, args.dry_run)
-    canonicalize_extracted_files(plan, repo, args.dry_run)
+    contract = resolve_backward_contract(worktree, source_op)
+    if contract.autograd:
+        # impl_name is the forward wrapper, not a misspelling of the task name.
+        # Never mechanically rename it to <forward>_backward.
+        extract_kernel(contract.kernel_module, worktree, repo, args.dry_run)
+        extract_test(source_op, worktree, repo, args.dry_run, relative_dst=contract.test_file)
+        extract_benchmark(source_op, worktree, repo, args.dry_run, relative_dst=contract.benchmark_file)
+        insert_ops_init(contract.kernel_module, worktree, repo, args.dry_run)
+        insert_full_config(contract.forward_name, worktree, repo, args.dry_run)
+        insert_operators_yaml(source_op, worktree, repo, args.dry_run,
+                              forward_name=contract.forward_name, upstream_ref=upstream_ref)
+        insert_tune_configs(contract.kernel_module, worktree, repo, args.dry_run)
+        if source_op != canonical_op:
+            from dataclasses import replace
+
+            task_plan = replace(plan, impl_name=source_op, impl_op_id=plan.source_op_id)
+            canonicalize_extracted_files(task_plan, repo, args.dry_run,
+                                         extra_files=(contract.test_file, contract.benchmark_file))
+    else:
+        module_op = contract.kernel_module if contract.mode == "aten" else source_op
+        extract_kernel(module_op, worktree, repo, args.dry_run)
+        extract_test(impl_op, worktree, repo, args.dry_run)
+        extract_benchmark(impl_op, worktree, repo, args.dry_run)
+        insert_ops_init(module_op, worktree, repo, args.dry_run)
+        insert_full_config(impl_op, worktree, repo, args.dry_run)
+        insert_operators_yaml(impl_op, worktree, repo, args.dry_run, upstream_ref=upstream_ref)
+        insert_tune_configs(source_op, worktree, repo, args.dry_run)
+        canonicalize_extracted_files(plan, repo, args.dry_run)
 
     if not args.dry_run:
         write_name_plan(repo, plan)
 
     print(f"\n{Colors.OK}{Colors.BOLD}✓ 6 个文件已准备完毕{Colors.END}")
-    print(f"  src/flag_gems/ops/{canonical_op}.py")
+    print(f"  src/flag_gems/ops/{contract.kernel_module if contract.autograd else canonical_op}.py")
     print(f"  src/flag_gems/ops/__init__.py")
     print(f"  src/flag_gems/__init__.py")
     print(f"  tests/test_{test_file_id(canonical_op)}.py")

@@ -26,6 +26,7 @@ from datetime import datetime
 
 import yaml
 
+from backward_contract import resolve_backward_contract
 from name_plan import build_name_plan
 from paths import resolve_op_names, test_file_id
 from targets import add_target_args, resolve_target
@@ -112,12 +113,13 @@ def get_op_id(op_name, repo_dir=None):
 def get_changed_files(op_name, repo_dir, upstream_ref="upstream/infra-ci"):
     # 测试/benchmark 文件名去前导下划线（与裸算子共用），见 paths.test_file_id
     file_id = test_file_id(op_name)
+    contract = resolve_backward_contract(repo_dir, op_name)
     files = [
-        f"src/flag_gems/ops/{op_name}.py",
+        f"src/flag_gems/ops/{contract.kernel_module if contract.mode != 'forward' else op_name}.py",
         "src/flag_gems/ops/__init__.py",
         "src/flag_gems/__init__.py",
-        f"tests/test_{file_id}.py",
-        f"benchmark/test_{file_id}.py",
+        contract.test_file if contract.mode != "forward" else f"tests/test_{file_id}.py",
+        contract.benchmark_file if contract.mode != "forward" else f"benchmark/test_{file_id}.py",
         "conf/operators.yaml",
     ]
 
@@ -182,7 +184,8 @@ def _operator_mean_map(operator_means):
 def format_pr_body(op_name, pr_data, repo_dir):
     """Generate full PR description markdown from JSON data."""
     # 测试/benchmark 路径用共用文件名（去前导下划线），见 paths.test_file_id
-    file_id = test_file_id(op_name)
+    contract = resolve_backward_contract(repo_dir, op_name)
+    _op_id, mark_id = resolve_op_names(repo_dir, op_name)
     desc_text, kind = get_yaml_description(op_name, repo_dir)
     if not desc_text:
         desc_text = f"Triton kernel implementation for `{op_name}`."
@@ -252,22 +255,35 @@ def format_pr_body(op_name, pr_data, repo_dir):
 
     perf_table = "\n".join(perf_lines).rstrip()
 
+    backward_testing = ""
+    if contract.autograd:
+        backward_testing = (
+            f"- Compared all differentiable input gradients through `{contract.forward_name}` autograd\n"
+        )
+    timing_note = (
+        "Times repeated autograd.grad calls on a graph built by one untimed forward pass; "
+        "includes autograd overhead.\n\n" if contract.autograd else ""
+    )
+    module = contract.kernel_module if contract.mode != "forward" else op_name
+
     body = (
         f"## Summary\n"
         f"Adds a Triton kernel for `{op_name}`. {desc_text}\n\n"
         f"## Testing\n"
         f"- Validated against reference on device via `to_reference(inp, True)`\n"
+        f"{backward_testing}"
         f"- Tested on: Nvidia H20\n\n"
         f"## Performance\n"
-        f"Test command: `pytest benchmark/test_{file_id}.py --level core`\n\n"
+        f"Test command: `pytest {contract.benchmark_file} -m {mark_id} --level core`\n\n"
+        f"{timing_note}"
         f"{perf_table}\n\n"
         f"## Files Changed\n"
-        f"- `src/flag_gems/ops/{op_name}.py`: Triton kernel implementation\n"
-        f"- `tests/test_{file_id}.py`: Accuracy test\n"
-        f"- `benchmark/test_{file_id}.py`: Performance benchmark\n"
+        f"- `src/flag_gems/ops/{module}.py`: Triton kernel implementation\n"
+        f"- `{contract.test_file}`: Accuracy test\n"
+        f"- `{contract.benchmark_file}`: Performance benchmark\n"
         f"- `src/flag_gems/ops/__init__.py`: Register import and `__all__`\n"
         f"- `src/flag_gems/__init__.py`: Register to `_FULL_CONFIG`\n"
-        f"- `conf/operators.yaml`: Add operator entry (kind: {kind}, stage: alpha 5.5)"
+        f"- `conf/operators.yaml`: Add operator entry (kind: {kind})"
     )
 
     return body
@@ -305,11 +321,11 @@ def main():
         impl_name=args.impl_name,
     )
     op = plan.canonical_name
+    contract = resolve_backward_contract(repo, op)
     op_id = get_op_id(op, repo)
     # 测试/benchmark 文件名（与裸算子共用，无前导下划线）及本算子的 pytest mark。
     # 共用文件里必须用 -m <mark> 选中自己的 case，否则会连邻居算子一起跑，
     # benchmark 数据也会混进别人的行。
-    file_id = test_file_id(op)
     _op_id, mark_id = resolve_op_names(repo, op)
     gpu = args.gpu
     token = args.token
@@ -372,7 +388,7 @@ def main():
 
     # ── Step 3: 本地测试 ──
     step(3, "本地测试 (pytest)")
-    test_file = f"tests/test_{file_id}.py"
+    test_file = contract.test_file
     # Prepend the repo's src/ to PYTHONPATH so tests import THIS repo's flag_gems
     # (the system may have an editable install pointing at a different checkout).
     test_env = {
@@ -388,10 +404,17 @@ def main():
         output = (result.stdout[-1000:] if result else "") + (result.stderr[-500:] if result else "")
         fatal(f"本地测试失败:\n{output}")
     ok("本地测试全部通过")
+    if contract.autograd:
+        run(
+            ["python", "-m", "pytest", test_file, "-m", mark_id,
+             "--ref=cpu", "--quick", "-x", "--timeout=60"],
+            cwd=repo, timeout=180, env=test_env,
+        )
+        ok("backward CPU reference / quick 测试通过")
 
     # ── Step 4: benchmark ──
     step(4, "本地 benchmark (--level core)")
-    bench_file = f"benchmark/test_{file_id}.py"
+    bench_file = contract.benchmark_file
     result = run(
         ["python", "-m", "pytest", bench_file, "-m", mark_id, "--level", "core", "-s"],
         cwd=repo, timeout=300, check=False, capture=True,
@@ -403,18 +426,10 @@ def main():
     bench_output = result.stdout
     ok("benchmark 完成")
 
-    # Write gate marker — only after check + test + benchmark all pass
-    gate_dir = os.path.join(repo, ".pr_gate")
-    os.makedirs(gate_dir, exist_ok=True)
-    gate_file = os.path.join(gate_dir, f"{op_id}.passed")
-    with open(gate_file, "w") as f:
-        f.write("check=pass test=pass benchmark=pass\n")
-        f.write(f"time={datetime.now().isoformat()}\n")
-
     # ── Step 5: gen_pr_description.py ──
     step(5, "生成 PR 描述数据")
     result = run(
-        ["python", os.path.join(SCRIPTS_DIR, "gen_pr_description.py"), op, "--nvidia-stdin"],
+        ["python", os.path.join(SCRIPTS_DIR, "gen_pr_description.py"), op, "--repo", repo, "--nvidia-stdin"],
         input_data=bench_output, timeout=60,
     )
 
@@ -438,6 +453,13 @@ def main():
 
     if nv_case_count == 0:
         fatal("benchmark 无数据（0 case），请检查 benchmark 文件")
+
+    # Empty or unrelated benchmark data must never produce a passing marker.
+    gate_dir = os.path.join(repo, ".pr_gate")
+    os.makedirs(gate_dir, exist_ok=True)
+    with open(os.path.join(gate_dir, f"{op_id}.passed"), "w") as f:
+        f.write("check=pass test=pass benchmark=pass\n")
+        f.write(f"time={datetime.now().isoformat()}\n")
 
     # ── Step 6: git commit ──
     step(6, "git add + commit")

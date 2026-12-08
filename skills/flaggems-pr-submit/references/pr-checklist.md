@@ -2,6 +2,10 @@
 
 每个算子 PR 提交前逐项检查：
 
+backward 任务另按 [backward.md](backward.md) 区分独立 ATen 与 autograd 路径：
+无独立 backward 时，实现模块和注册是前向名，YAML id / mark / benchmark op_name 是
+backward 名；核对所有输入梯度、显式前向 gems_op 和 `is_backward=True`。
+
 ## 文件完整性
 
 - [ ] `src/flag_gems/ops/<op>.py` — kernel 实现文件
@@ -39,7 +43,7 @@
 - [ ] `for` 列出对应 aten op 名，并与 `_FULL_CONFIG` dispatch key 命名约定一致
 - [ ] `labels` 必须包含 `aten` + `KernelGen`，可加 `pointwise`/`reduction` 等分类
 - [ ] `kind` 类别：`Math`/`Reduction`/`NeuralNetwork`/`LinearAlg`/`Tensor`
-- [ ] `stages` 新增算子统一用 `alpha: '5.5'`（脚本强制覆盖 worktree 自带值）
+- [ ] `stages` 保留 worktree 的 stage 名称；新增 id 的版本不低于目标 base CI 中的 `MIN_NEW_STAGE_VERSION`（如有），不写死版本号
 
 ## 测试文件规范
 

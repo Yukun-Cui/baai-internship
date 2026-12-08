@@ -15,6 +15,8 @@ import re
 import sys
 from typing import Any
 
+from backward_support import resolve_backward_contract, validate_autograd_contract
+
 try:
     import yaml
 except ImportError:
@@ -223,6 +225,26 @@ def validate_operator(
             }
         }
     """
+    contract = resolve_backward_contract(worktree_path, operator)
+    if contract.autograd:
+        variants = {"backward": operator.lstrip("_")}
+        checks = {"operators_yaml": check_operators_yaml(worktree_path, variants)}
+        for key, relative in (("test_file", contract.test_file),
+                              ("benchmark_file", contract.benchmark_file)):
+            checks[key] = check_pytest_marks(os.path.join(worktree_path, relative), variants)
+        missing = [item for check in checks.values() for item in check["missing"]]
+        missing.extend(validate_autograd_contract(worktree_path, contract, operator.lstrip("_")))
+        yaml_path = os.path.join(worktree_path, "conf/operators.yaml")
+        if yaml is not None and os.path.isfile(yaml_path):
+            with open(yaml_path) as f:
+                entries = (yaml.safe_load(f) or {}).get("ops", [])
+            entry = next((e for e in entries if e.get("id") == operator.lstrip("_")), {})
+            registered = infer_aten_ops_from_worktree(worktree_path, contract.forward_name)
+            if not entry.get("for") or not set(entry["for"]) <= set(registered):
+                missing.append("autograd backward YAML 'for' must reference the registered forward ATen operator")
+        return {"valid": not missing, "missing": missing, "checks": checks,
+                "backward_mode": contract.mode}
+
     # Fallback: if aten_ops is empty, try to infer from worktree
     if not aten_ops:
         logger.debug(
@@ -253,12 +275,12 @@ def validate_operator(
     all_missing.extend(checks["operators_yaml"]["missing"])
 
     # Check test file
-    test_file = os.path.join(worktree_path, "tests", f"test_{operator}.py")
+    test_file = os.path.join(worktree_path, contract.test_file)
     checks["test_file"] = check_pytest_marks(test_file, variants)
     all_missing.extend(checks["test_file"]["missing"])
 
     # Check benchmark file
-    benchmark_file = os.path.join(worktree_path, "benchmark", f"test_{operator}.py")
+    benchmark_file = os.path.join(worktree_path, contract.benchmark_file)
     checks["benchmark_file"] = check_pytest_marks(benchmark_file, variants)
     all_missing.extend(checks["benchmark_file"]["missing"])
 
