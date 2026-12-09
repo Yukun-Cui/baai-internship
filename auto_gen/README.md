@@ -220,8 +220,12 @@ aten::add.Scalar
 - 独立 ATen backward：按真实 schema 实现、注册和直接测试；benchmark 不设
   `is_backward=True`，避免误测二阶梯度。
 - 无独立 ATen backward：在实际前向模块接入 `autograd.Function.apply`，反向调用 Triton；
-  `_FULL_CONFIG` 只注册前向 wrapper。YAML 的 backward id 对应 backward mark，
-  `for` 引用真实前向 ATen 注册名。
+  同时提供公开的 `<task_backward>` host 接口，在 `ops/__init__.py` 导入并加入 `__all__`，
+  保留前向导出。公开接口与 Autograd 接入是两项独立检查。
+- `_FULL_CONFIG` 只注册真实前向 wrapper；需要显式 Autograd fallthrough 时更新已有条目，
+  使用 `None, ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)`，不重复注册。
+  文档允许 `.apply()` 无额外 dispatch override 的配置，不能一律禁止额外 dispatch key。
+  YAML 的 backward id 对应 backward mark，`for` 引用真实前向 ATen 注册名。
 - accuracy 用相同的输出梯度分别对 PyTorch / Gems 前向结果求输入梯度，并逐个比较；
   benchmark 设置 backward `op_name`、`is_backward=True` 和显式前向 `gems_op`。
   计时是复用一次未计时前向所建计算图的 `autograd.grad`，包括 autograd 开销。
@@ -230,8 +234,16 @@ aten::add.Scalar
 
 生成端与提交端共用 `skills/flaggems-pr-submit/scripts/backward_contract.py`：
 它只解析源码和 YAML，不导入 torch。CUDA 完整性检查按真实前向注册与 backward
-测试分别校验，不再要求一个虚构的 backward `_FULL_CONFIG` 条目。
+Python 导出、autograd 链路、测试分别校验，不要求一个虚构的 backward `_FULL_CONFIG` 条目。
+注册推断和提取使用 AST，保留多行配置及嵌套的 dispatch 参数，已有 forward 配置可原地更新。
 因此单独拷贝 `auto_gen/` 时也需携带该公共模块所在的提交 skill。
+要求来源：[Aten 算子 backward 实现](../Aten%20算子%20backward%20实现.md)。
+
+CPU 回归检查（在仓库根目录运行，无需 GPU）：
+
+```bash
+python -m pytest auto_gen/tests/test_backward_contract.py --confcutdir=auto_gen/tests -q
+```
 
 1. **读取配置**：加载 `config.yaml` 和 `.env`
 2. **解析算子列表**：读取并解析算子列表文件

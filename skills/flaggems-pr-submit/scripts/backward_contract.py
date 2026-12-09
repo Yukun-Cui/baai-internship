@@ -18,9 +18,10 @@ def read_tree(path):
         return ast.Module(body=[], type_ignores=[])
 
 
-def registrations(repo):
-    result = {}
-    for node in read_tree(Path(repo) / "src/flag_gems/__init__.py").body:
+def full_config_entries(tree):
+    """Return complete registration tuples, including nested dispatch options."""
+    result = []
+    for node in tree.body:
         if not isinstance(node, ast.Assign):
             continue
         if not any(
@@ -36,8 +37,36 @@ def registrations(repo):
                 and isinstance(item.elts[0], ast.Constant)
                 and isinstance(item.elts[1], ast.Name)
             ):
-                result[item.elts[0].value] = item.elts[1].id
+                result.append(item)
     return result
+
+
+def registrations(repo):
+    tree = read_tree(Path(repo) / "src/flag_gems/__init__.py")
+    return {item.elts[0].value: item.elts[1].id for item in full_config_entries(tree)}
+
+
+def ops_exports(repo):
+    """Read public bindings and __all__ without importing FlagGems."""
+    bindings, public = {}, set()
+    for node in read_tree(Path(repo) / "src/flag_gems/ops/__init__.py").body:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                bindings[alias.asname or alias.name] = (node.module, alias.name)
+        if (
+            isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "__all__"
+                for target in node.targets
+            )
+            and isinstance(node.value, (ast.List, ast.Tuple))
+        ):
+            public.update(
+                item.value
+                for item in node.value.elts
+                if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            )
+    return bindings, public
 
 
 def marked_functions(tree, mark):
@@ -177,6 +206,12 @@ def implementation_modules(repo, contract):
     """Include the forward module and its task-specific backward kernels."""
     modules = [contract.kernel_module]
     if contract.autograd:
+        bindings, _ = ops_exports(repo)
+        binding = bindings.get(contract.task_name)
+        if binding and binding[0].startswith("flag_gems.ops."):
+            module = binding[0].removeprefix("flag_gems.ops.")
+            if module not in modules:
+                modules.append(module)
         for module in modules:
             path = Path(repo) / f"src/flag_gems/ops/{module}.py"
             for node in read_tree(path).body:
@@ -192,13 +227,134 @@ def implementation_modules(repo, contract):
     return modules
 
 
+def _is_autograd_key(node):
+    name = ast.unparse(node)
+    return (
+        name == "AUTOGRAD_DISPATCH_KEY"
+        or name.split(".")[-1] == "Autograd"
+        or (isinstance(node, ast.Constant) and node.value == "Autograd")
+    )
+
+
+def validate_backward_exports(repo, contract):
+    """Backward Python exports and Autograd dispatch are separate contracts."""
+    bindings, public = ops_exports(repo)
+    missing = []
+    for name in (contract.forward_name, contract.task_name):
+        binding = bindings.get(name)
+        if binding is None or not binding[0].startswith("flag_gems.ops."):
+            missing.append(f"ops/__init__.py must import the public wrapper {name}")
+        if name not in public:
+            missing.append(f"ops/__init__.py __all__ must include {name}")
+    binding = bindings.get(contract.task_name)
+    if binding and binding[0].startswith("flag_gems.ops."):
+        module, symbol = binding
+        tree = read_tree(
+            Path(repo) / "src" / Path(*module.split(".")).with_suffix(".py")
+        )
+        function = next(
+            (
+                n
+                for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == symbol
+            ),
+            None,
+        )
+        if function is None or any(
+            "jit" in ast.unparse(decorator) for decorator in function.decorator_list
+        ):
+            missing.append(
+                f"{contract.task_name} must export a host backward wrapper, not a Triton JIT kernel"
+            )
+    return missing
+
+
+def validate_autograd_registration(repo, contract):
+    """Allow Function.apply alone or the documented Autograd fallthrough pair."""
+    entries = full_config_entries(read_tree(Path(repo) / "src/flag_gems/__init__.py"))
+    forward_entries = [
+        item for item in entries if item.elts[1].id == contract.forward_name
+    ]
+    missing = []
+    if not forward_entries:
+        missing.append(
+            f"_FULL_CONFIG must register the forward wrapper {contract.forward_name}"
+        )
+    keys = [item.elts[0].value for item in forward_entries]
+    if len(keys) != len(set(keys)):
+        missing.append(
+            f"_FULL_CONFIG has duplicate forward registrations for {contract.forward_name}"
+        )
+    for item in forward_entries:
+        if len(item.elts) < 4:
+            continue  # Function.apply is sufficient when no dispatch override is set.
+        extra = item.elts[3]
+        if not isinstance(extra, (ast.Tuple, ast.List)):
+            missing.append(
+                f"{item.elts[0].value}: Autograd dispatch options must be explicit tuples"
+            )
+            continue
+        for option in extra.elts:
+            if _is_autograd_key(option):
+                missing.append(
+                    f"{item.elts[0].value}: use (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel), not a bare Autograd key"
+                )
+            elif (
+                isinstance(option, (ast.Tuple, ast.List))
+                and option.elts
+                and _is_autograd_key(option.elts[0])
+            ):
+                if (
+                    len(option.elts) != 2
+                    or ast.unparse(option.elts[1]) != "torch.library.fallthrough_kernel"
+                ):
+                    missing.append(
+                        f"{item.elts[0].value}: Autograd override must use torch.library.fallthrough_kernel"
+                    )
+    if any(
+        item.elts[0].value == contract.task_name
+        or item.elts[1].id == contract.task_name
+        for item in entries
+    ):
+        missing.append(
+            f"autograd task must not invent an ATen registration for {contract.task_name}"
+        )
+    return missing
+
+
 def validate_autograd_contract(repo, contract, mark):
     """Static evidence of the autograd path; runtime accuracy remains mandatory."""
     if not contract.autograd:
         return []
     repo = Path(repo)
-    missing = []
-    tree = read_tree(repo / f"src/flag_gems/ops/{contract.kernel_module}.py")
+    missing = validate_backward_exports(repo, contract)
+    missing.extend(validate_autograd_registration(repo, contract))
+    tree = ast.Module(
+        body=[
+            node
+            for module in implementation_modules(repo, contract)
+            for node in read_tree(repo / f"src/flag_gems/ops/{module}.py").body
+        ],
+        type_ignores=[],
+    )
+    bindings, _ = ops_exports(repo)
+    binding = bindings.get(contract.task_name)
+    if binding:
+        public_backward = next(
+            (
+                n
+                for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == binding[1]
+            ),
+            None,
+        )
+        if public_backward is not None and not any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Subscript)
+            for n in ast.walk(_scope(tree, mark, [public_backward]))
+        ):
+            missing.append(
+                f"public backward wrapper {contract.task_name} must reach a Triton kernel launch"
+            )
     wrapper = next(
         (
             n
@@ -249,16 +405,6 @@ def validate_autograd_contract(repo, contract, mark):
             missing.append(
                 f"{function.name}.backward must reach a Triton kernel launch"
             )
-    config = registrations(repo)
-    if contract.forward_name not in config.values():
-        missing.append(
-            f"_FULL_CONFIG must register the forward wrapper {contract.forward_name}"
-        )
-    if contract.task_name in config or contract.task_name in config.values():
-        missing.append(
-            f"autograd task must not invent an ATen registration for {contract.task_name}"
-        )
-
     test_tree = read_tree(repo / contract.test_file)
     tests = list(marked_functions(test_tree, mark))
     if not tests:

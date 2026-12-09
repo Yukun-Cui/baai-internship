@@ -15,7 +15,11 @@ import re
 import sys
 from typing import Any
 
-from backward_support import resolve_backward_contract, validate_autograd_contract
+from backward_support import (
+    registrations,
+    resolve_backward_contract,
+    validate_autograd_contract,
+)
 
 try:
     import yaml
@@ -71,35 +75,13 @@ def infer_aten_ops_from_worktree(worktree_path: str, operator: str) -> list[str]
     Returns:
         List of aten ops like ['sign', 'sign.out', 'sign_']
     """
-    init_py = os.path.join(worktree_path, "src", "flag_gems", "__init__.py")
-    if not os.path.exists(init_py):
-        return []
-
-    try:
-        with open(init_py) as f:
-            content = f.read()
-    except Exception:
-        return []
-
-    aten_ops = []
-    # Look for lines like: ("sign", sign), ("sign.out", sign_out), ("sign_", sign_)
-    # Match operator name or operator_ or operator.out
-    patterns = [
-        rf'\("{re.escape(operator)}"',  # base: ("sign"
-        rf'\("{re.escape(operator)}\.out"',  # out: ("sign.out"
-        rf'\("{re.escape(operator)}_"',  # inplace: ("sign_"
+    wrappers = {operator, f"{operator}_", f"{operator}_out"}
+    aten_names = {operator, f"{operator}_", f"{operator}.out"}
+    return [
+        name
+        for name, wrapper in registrations(worktree_path).items()
+        if name in aten_names or wrapper in wrappers
     ]
-
-    for pattern in patterns:
-        matches = re.findall(pattern, content)
-        if pattern == patterns[0] and matches:
-            aten_ops.append(operator)
-        elif pattern == patterns[1] and matches:
-            aten_ops.append(f"{operator}.out")
-        elif pattern == patterns[2] and matches:
-            aten_ops.append(f"{operator}_")
-
-    return aten_ops
 
 
 def check_operators_yaml(

@@ -13,10 +13,28 @@
   标量参数存 ctx，`backward` 启动 Triton kernel，根据 `ctx.needs_input_grad` 计算所需梯度，
   返回值数量和输入参数一一对应，非 Tensor/不求导输入返回 `None`。
   前向 wrapper 必须通过 `Function.apply(...)` 进入；保留原有前向行为和已有注释。
-- `ops/__init__.py` 导出前向 wrapper；`_FULL_CONFIG` 仅保留真实前向注册，
-  如 `("baddbmm", baddbmm)`，不虚构 `baddbmm_backward`，不加额外 Autograd dispatch key。
+- 提供可直接调用的 host 接口 `{{OPERATOR}}(...)`，封装反向 Triton kernel 的启动，
+  `Function.backward` 调用该接口。即使没有对应 ATen schema，也必须能通过
+  `flag_gems.{{OPERATOR}}(...)` 调用；不得仅有私有反向 helper。
+- `ops/__init__.py` 分别导入前向 wrapper 和 `{{OPERATOR}}`，并把两者加入 `__all__`。
+  导出的是 Python host 接口，不是 `@triton.jit` kernel。
+- **Python backward 导出与 Autograd dispatch 接入分别检查**：`_FULL_CONFIG` 只注册真实
+  forward，不虚构 ATen backward；需要显式 Autograd fallthrough 时，更新已有 forward
+  条目为下面的完整配置，不重复追加同名注册，也不能只写裸 `AUTOGRAD_DISPATCH_KEY`。
+  文档中的 `.apply()` 方式若不需要额外 dispatch override，可保留 `("forward_name", forward_name)`；
+  `.apply()` 接入和公开 backward 导出仍都必须存在。
+
+```python
+(
+    "forward_name",  # 替换成真实 forward ATen 名
+    forward_name,    # 替换成真实 forward wrapper
+    None,
+    ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+),
+```
+
 - 无独立 backward 的 YAML 条目：id 为 `{{OPERATOR}}`（去前导下划线规则照旧），
-  `for` 指向真实前向 ATen 名；已有前向条目保持原样，backward 条目带 `KernelGen`，
+  `for` 指向真实前向 ATen 名；已有前向条目保持原样，backward 条目带 `aten` 和 `KernelGen`，
   stage 按实际情况填写；版本参考仓库 CI 的 `MIN_NEW_STAGE_VERSION`（如有），不固定版本号。
   若已有 backward 元数据，以本仓库真实语义为准，
   不得创建一个不存在的 schema 来凑齐注册。
@@ -42,7 +60,7 @@
 
 无独立 backward 时用前向 callable 构图、框架的 `is_backward=True` 路径计时。
 `op_name` 显式设成 `{{OPERATOR}}`，mark 同名；`gems_op` 显式传前向 wrapper，
-避免框架按 backward op_name 寻找不存在的 `flag_gems.<backward>` 或误测 PyTorch。
+避免框架按 backward op_name 将公开的反向接口误当作前向 callable，或误测 PyTorch。
 
 ```python
 @pytest.mark.{{OPERATOR}}

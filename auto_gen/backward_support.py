@@ -16,3 +16,4 @@ _spec.loader.exec_module(_module)
 
 resolve_backward_contract = _module.resolve_backward_contract
 validate_autograd_contract = _module.validate_autograd_contract
+registrations = _module.registrations

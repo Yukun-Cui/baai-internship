@@ -20,10 +20,18 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 
 import yaml
 
-from backward_contract import _scope, implementation_modules, marked_functions, resolve_backward_contract
+from backward_contract import (
+    _scope,
+    full_config_entries,
+    implementation_modules,
+    marked_functions,
+    ops_exports,
+    resolve_backward_contract,
+)
 from name_plan import build_name_plan, write_name_plan
 from paths import id_to_mark, resolve_op_names, test_file_id
 from stage_policy import base_operator_ids, minimum_stage_version, normalize_new_stages
@@ -294,7 +302,6 @@ def find_all_related_test_functions(content, op_id, primary_func_name, op=None):
         func_names = [primary_func_name]
 
     return func_names
-
 
 
 def extract_assignment_block(content, name):
@@ -1466,6 +1473,109 @@ def extract_benchmark(op, worktree, repo, dry_run, relative_dst=None):
 # ---------------------------------------------------------------------------
 
 
+def _source_offset(content, node, end=False):
+    lines = content.splitlines(keepends=True)
+    line = node.end_lineno if end else node.lineno
+    column = node.end_col_offset if end else node.col_offset
+    # AST columns are UTF-8 byte offsets; source edits use Python characters.
+    return sum(map(len, lines[: line - 1])) + len(
+        lines[line - 1].encode()[:column].decode()
+    )
+
+
+def _insert_public_name(content, name):
+    tree = ast.parse(content)
+    value = next(
+        (
+            node.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
+        ),
+        None,
+    )
+    if not isinstance(value, (ast.List, ast.Tuple)):
+        fatal("ops/__init__.py 缺少静态 __all__ 列表")
+    strings = [
+        n
+        for n in value.elts
+        if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    ]
+    if any(n.value == name for n in strings):
+        return content
+    following = next((n for n in strings if n.value.casefold() > name.casefold()), None)
+    if following is not None:
+        pos = _source_offset(content, following)
+        line_start = content.rfind("\n", 0, pos) + 1
+        if not content[line_start:pos].strip():
+            return content[:line_start] + f'    "{name}",\n' + content[line_start:]
+        return content[:pos] + f'"{name}", ' + content[pos:]
+    close = _source_offset(content, value, end=True) - 1
+    line_start = content.rfind("\n", 0, close) + 1
+    if not content[line_start:close].strip():
+        # Existing FlagGems lists have trailing commas. Preserve every old line.
+        if value.elts:
+            last_end = _source_offset(content, value.elts[-1], end=True)
+            if not content[last_end:close].lstrip().startswith(","):
+                content = content[:last_end] + "," + content[last_end:]
+                line_start += 1
+        return content[:line_start] + f'    "{name}",\n' + content[line_start:]
+    prefix = "" if not value.elts or content[:close].rstrip().endswith(",") else ","
+    return content[:close] + prefix + f' "{name}",' + content[close:]
+
+
+def insert_autograd_exports(contract, worktree, repo, dry_run):
+    """Export forward and backward host wrappers, including split modules."""
+    section("Step 4: forward/backward Python 接口导出")
+    bindings, public = ops_exports(worktree)
+    path = os.path.join(repo, "src/flag_gems/ops/__init__.py")
+    with open(path) as f:
+        content = f.read()
+    for name in (contract.forward_name, contract.task_name):
+        if name not in bindings or name not in public:
+            fatal(f"worktree 必须在 ops/__init__.py import 和 __all__ 中导出 {name}")
+        module, symbol = bindings[name]
+        # Inspect the edited buffer as well, so dry runs and repeated calls agree.
+        imported = {
+            alias.asname or alias.name: (node.module, alias.name)
+            for node in ast.parse(content).body
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+        }
+        if name in imported and imported[name] != (module, symbol):
+            fatal(f"目标接口 {name} 已从不同模块导入: {imported[name]}")
+        if name not in imported:
+            imports = [
+                node
+                for node in ast.parse(content).body
+                if isinstance(node, ast.ImportFrom)
+                and node.module
+                and node.module.startswith("flag_gems.ops.")
+            ]
+            following = next(
+                (
+                    node
+                    for node in imports
+                    if node.module.casefold() > module.casefold()
+                ),
+                None,
+            )
+            lines = content.splitlines(keepends=True)
+            line = (
+                following.lineno - 1
+                if following
+                else (imports[-1].end_lineno if imports else 0)
+            )
+            pos = sum(map(len, lines[:line]))
+            alias = symbol if symbol == name else f"{symbol} as {name}"
+            content = content[:pos] + f"from {module} import {alias}\n" + content[pos:]
+        content = _insert_public_name(content, name)
+        ok(f"导出 host wrapper: {name}")
+    if not dry_run:
+        with open(path, "w") as f:
+            f.write(content)
+
+
 def insert_ops_init(op, worktree, repo, dry_run):
     section("Step 4: ops/__init__.py")
     wt_init = os.path.join(worktree, "src/flag_gems/ops/__init__.py")
@@ -1639,100 +1749,123 @@ def insert_ops_init(op, worktree, repo, dry_run):
 
 
 def insert_full_config(op, worktree, repo, dry_run):
+    """Copy complete tuples and update existing dispatch options in place."""
     section("Step 5: _FULL_CONFIG")
-    wt_init = os.path.join(worktree, "src/flag_gems/__init__.py")
-    repo_init = os.path.join(repo, "src/flag_gems/__init__.py")
-
-    # Extract config entries from worktree
-    with open(wt_init) as f:
-        wt_content = f.read()
-
-    # Find all config entries for this op
+    source = os.path.join(worktree, "src/flag_gems/__init__.py")
+    target = os.path.join(repo, "src/flag_gems/__init__.py")
+    with open(source) as f:
+        original = f.read()
+    with open(target) as f:
+        content = f.read()
     op_id = get_op_id(op)
-    config_entries = []
-    for line in wt_content.split("\n"):
-        line_stripped = line.strip()
-        if line_stripped.startswith("(") and ("," in line_stripped):
-            match = re.match(r'\(\s*"([^"]+)"\s*,\s*(\w+)', line_stripped)
-            if match:
-                aten_name, func_name = match.groups()
-                # special_* → special.* 格式修正
-                if aten_name.startswith("special_") and "." not in aten_name:
-                    corrected = aten_name.replace("special_", "special.", 1)
-                    line_stripped = line_stripped.replace(f'"{aten_name}"', f'"{corrected}"')
-                    warn(f"_FULL_CONFIG aten name 自动修正: {aten_name} → {corrected}")
-                    aten_name = corrected
-                base_name = aten_name.split(".")[0].replace("special", "special").lstrip("_")
-                func_base = func_name.replace("special_", "").lstrip("_")
-                op_base = op.replace("special_", "").lstrip("_")
-                op_id_base = op_id.replace("special_", "").lstrip("_")
-                if (base_name == op or base_name == op_id
-                        or func_name == op or func_name == op_id
-                        or func_base == op_base or func_base == op_id_base):
-                    config_entries.append(line_stripped.rstrip(",") + ",")
-
-    if not config_entries:
+    wanted = {
+        op,
+        op_id,
+        op.replace("special_", "").lstrip("_"),
+        op_id.replace("special_", "").lstrip("_"),
+    }
+    selected = []
+    for entry in full_config_entries(ast.parse(original)):
+        name, function = entry.elts[0].value, entry.elts[1].id
+        if (
+            name.split(".")[0].lstrip("_") in wanted
+            or function in wanted
+            or function.replace("special_", "").lstrip("_") in wanted
+        ):
+            selected.append(entry)
+    if not selected:
         fatal(f"worktree _FULL_CONFIG 中未找到 {op} 的条目")
-
-    for entry in config_entries:
-        ok(f"配置: {entry}")
-
-    # Read repo file
-    with open(repo_init) as f:
-        repo_content = f.read()
-
-    repo_lines = repo_content.split("\n")
-
-    # Find _FULL_CONFIG block
-    config_start = None
-    config_end = None
-    for i, line in enumerate(repo_lines):
-        if "_FULL_CONFIG" in line and "=" in line:
-            config_start = i
-        if config_start is not None and line.strip() == ")":
-            config_end = i
-            break
-
-    if config_start is None or config_end is None:
-        fatal("未找到 _FULL_CONFIG 定义")
-
-    # Insert each entry (deduplicate: track inserted aten names)
-    inserted_names = set()
-    for entry in config_entries:
-        match = re.match(r'\(\s*"([^"]+)"', entry)
-        if not match:
+    names = [entry.elts[0].value for entry in selected]
+    if len(names) != len(set(names)):
+        fatal(f"worktree _FULL_CONFIG 中 {op} 有重复注册")
+    for entry in selected:
+        name = entry.elts[0].value
+        fragment = textwrap.dedent(
+            " " * entry.col_offset + ast.get_source_segment(original, entry)
+        )
+        if name.startswith("special_") and "." not in name:
+            corrected = name.replace("special_", "special.", 1)
+            fragment = fragment.replace(repr(name), repr(corrected), 1).replace(
+                f'"{name}"', f'"{corrected}"', 1
+            )
+            name = corrected
+            warn(f"_FULL_CONFIG aten name 自动修正: {entry.elts[0].value} → {name}")
+        tree = ast.parse(content)
+        existing = full_config_entries(tree)
+        matches = [node for node in existing if node.elts[0].value == name]
+        if len(matches) > 1:
+            fatal(f"目标 _FULL_CONFIG 中 {name} 有重复注册")
+        if matches:
+            node = matches[0]
+            if ast.dump(node, include_attributes=False) == ast.dump(
+                ast.parse(fragment, mode="eval").body, include_attributes=False
+            ):
+                ok(f'_FULL_CONFIG 已包含完整配置 "{name}"')
+                continue
+            begin, end = _source_offset(content, node), _source_offset(
+                content, node, end=True
+            )
+            indented = fragment.replace("\n", "\n" + " " * node.col_offset)
+            content = content[:begin] + indented + content[end:]
+            ok(f'_FULL_CONFIG 更新 "{name}" 的完整配置（含 dispatch）')
             continue
-        aten_name = match.group(1)
-
-        # Check if already exists in repo OR already inserted in this run
-        if f'"{aten_name}"' in repo_content or aten_name in inserted_names:
-            ok(f'_FULL_CONFIG 已包含 "{aten_name}"')
-            continue
-
-        # Find insertion point by alphabetical order of aten name
-        insert_idx = config_end
-        for i in range(config_start + 1, config_end):
-            line_match = re.search(r'\(\s*"([^"]+)"', repo_lines[i])
-            if line_match:
-                existing_name = line_match.group(1)
-                if aten_name < existing_name:
-                    insert_idx = i
-                    break
-                insert_idx = i + 1
-
-        indent = "    "
-        repo_lines.insert(insert_idx, f"{indent}{entry}")
-        config_end += 1
-        inserted_names.add(aten_name)
-        ok(f'_FULL_CONFIG 插入 "{aten_name}" 在行 {insert_idx + 1}')
-
-    new_content = "\n".join(repo_lines)
-
+        following = next(
+            (
+                node
+                for node in existing
+                if node.elts[0].value.casefold() > name.casefold()
+            ),
+            None,
+        )
+        if following:
+            pos = _source_offset(content, following)
+            line_start = content.rfind("\n", 0, pos) + 1
+            if not content[line_start:pos].strip():
+                block = textwrap.indent(fragment, " " * following.col_offset) + ",\n"
+                content = content[:line_start] + block + content[line_start:]
+            else:
+                content = content[:pos] + fragment + ", " + content[pos:]
+        else:
+            config = next(
+                (
+                    node.value
+                    for node in tree.body
+                    if isinstance(node, ast.Assign)
+                    and any(
+                        isinstance(t, ast.Name) and t.id == "_FULL_CONFIG"
+                        for t in node.targets
+                    )
+                ),
+                None,
+            )
+            if not isinstance(config, (ast.Tuple, ast.List)):
+                fatal("未找到静态 _FULL_CONFIG 定义")
+            close = _source_offset(content, config, end=True) - 1
+            line_start = content.rfind("\n", 0, close) + 1
+            if not content[line_start:close].strip():
+                if config.elts:
+                    last_end = _source_offset(content, config.elts[-1], end=True)
+                    if not content[last_end:close].lstrip().startswith(","):
+                        content = content[:last_end] + "," + content[last_end:]
+                        line_start += 1
+                block = textwrap.indent(fragment, "    ") + ",\n"
+                content = content[:line_start] + block + content[line_start:]
+            else:
+                prefix = (
+                    ""
+                    if not config.elts or content[:close].rstrip().endswith(",")
+                    else ","
+                )
+                content = (
+                    content[:close] + prefix + " " + fragment + "," + content[close:]
+                )
+        ok(f'_FULL_CONFIG 插入 "{name}" 的完整配置')
+    ast.parse(content)
     if dry_run:
         ok("[DRY] __init__.py 将被更新")
     else:
-        with open(repo_init, "w") as f:
-            f.write(new_content)
+        with open(target, "w") as f:
+            f.write(content)
         ok("__init__.py 已更新")
 
 
@@ -1970,8 +2103,6 @@ def _insert_yaml_entry(entry, repo_yaml, entry_id, existing_ids, dry_run, minimu
         with open(repo_yaml, "w") as f:
             f.writelines(yaml_lines)
         ok(f"operators.yaml 已更新 ({entry_id})")
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -2237,7 +2368,7 @@ def main():
             extract_kernel(module, worktree, repo, args.dry_run)
         extract_test(source_op, worktree, repo, args.dry_run, relative_dst=contract.test_file)
         extract_benchmark(source_op, worktree, repo, args.dry_run, relative_dst=contract.benchmark_file)
-        insert_ops_init(contract.kernel_module, worktree, repo, args.dry_run)
+        insert_autograd_exports(contract, worktree, repo, args.dry_run)
         insert_full_config(contract.forward_name, worktree, repo, args.dry_run)
         insert_operators_yaml(source_op, worktree, repo, args.dry_run,
                               forward_name=contract.forward_name, upstream_ref=upstream_ref)

@@ -13,6 +13,7 @@ Usage:
     --check: Only check if files are sorted, exit 1 if not (for CI)
 """
 import argparse
+import ast
 import re
 import sys
 from collections import Counter
@@ -139,6 +140,20 @@ def sort_full_config(init_path: Path, check_only: bool = False) -> bool:
     prefix = config_match.group(1)
     config_body = config_match.group(2)
     suffix = config_match.group(3)
+    try:
+        value = next(
+            node.value
+            for node in ast.parse(content).body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(t, ast.Name) and t.id == "_FULL_CONFIG" for t in node.targets
+            )
+        )
+        entry_ends = {node.lineno: node.end_lineno for node in value.elts}
+    except (SyntaxError, StopIteration, AttributeError):
+        print(f"❌ {init_path}: cannot parse _FULL_CONFIG safely")
+        return False
+    body_start_line = content[: config_match.start(2)].count("\n") + 1
 
     # Parse entries (handles single-line tuples, multi-line tuples, and comments)
     entries = (
@@ -160,7 +175,11 @@ def sort_full_config(init_path: Path, check_only: bool = False) -> bool:
             i += 1
             continue
 
-        if stripped.startswith("(") and stripped.endswith("),"):
+        if (
+            stripped.startswith("(")
+            and stripped.endswith("),")
+            and entry_ends.get(body_start_line + i) == body_start_line + i
+        ):
             # Single-line tuple: ("aten_name", func_name),
             match = re.match(r'\("([^"]+)"', stripped)
             if match:
@@ -169,15 +188,16 @@ def sort_full_config(init_path: Path, check_only: bool = False) -> bool:
             continue
 
         if stripped.startswith("("):
-            # Multi-line tuple — collect until closing '),'
-            block_lines = [lines[i]]
-            i += 1
-            while i < len(lines) and not lines[i].strip().startswith("),"):
-                block_lines.append(lines[i])
-                i += 1
-            if i < len(lines):
-                block_lines.append(lines[i])  # the '),' line
-                i += 1
+            # Use the outer AST span: nested dispatch tuples also end in '),'.
+            end_line = entry_ends.get(body_start_line + i)
+            if end_line is None:
+                print(
+                    f"❌ {init_path}: cannot locate full registration at line {body_start_line + i}"
+                )
+                return False
+            end_index = end_line - body_start_line + 1
+            block_lines = lines[i:end_index]
+            i = end_index
             block_text = "\n".join(line.rstrip() for line in block_lines)
             match = re.search(r'"([^"]+)"', block_text)
             sort_key = match.group(1) if match else None

@@ -9,7 +9,7 @@
 | 场景 | 实现和注册 | accuracy | benchmark |
 | --- | --- | --- | --- |
 | 存在对应独立 ATen backward | 真实 backward wrapper 和 schema | 直接比较 backward 输出 | 直接调用 backward，默认 `is_backward=False` |
-| 无独立 ATen backward | 前向 wrapper 调 `autograd.Function.apply`，backward 启动 Triton；只保留真实前向注册 | 两套独立输入和图，相同 out_grad，各自求所有可微输入梯度 | 前向 callables，`is_backward=True`，显式 `gems_op=flag_gems.<forward>` |
+| 无独立 ATen backward | 前向 wrapper 调 `autograd.Function.apply`，backward 调公开的 Triton host 接口；只保留真实前向 ATen 注册 | 两套独立输入和图，相同 out_grad，各自求所有可微输入梯度 | 前向 callables，`is_backward=True`，显式 `gems_op=flag_gems.<forward>` |
 
 先核对当前 worktree 的 schema 和已有 precedent，不能仅凭名字推断 schema。
 特别是 loss / attention 等公共前向名、ATen 名、模块名常有差异。
@@ -19,14 +19,38 @@
 - `forward` 保存反向所需张量（`ctx.save_for_backward`）和标量参数；`backward`
   根据 `ctx.needs_input_grad` 计算所需梯度，返回项与 `.apply` 输入一一对应。
   不可微输入和非 Tensor 参数对应 `None`；广播输入梯度按输入 shape 归约。
-- 在现有前向模块中补反向即可。导出前向 wrapper，`_FULL_CONFIG` 如
-  `("baddbmm", baddbmm)`，不重复插入，不加额外 Autograd dispatch key。
+- 在现有前向模块中补反向，或由前向模块导入任务专属 backward 模块。必须提供
+  `<task_backward>(...)` host 接口封装 Triton 启动，`Function.backward` 调它；
+  `ops/__init__.py` 同时 import 前向和 backward 接口，并在 `__all__` 中公开两者，
+  让 `flag_gems.<task_backward>` 可直接调用。禁止把 JIT kernel 当公开接口导出。
+- **公开 backward 接口和 Autograd dispatch 接入分别验收**。没有独立 ATen schema
+  不代表不导出 Python backward。`_FULL_CONFIG` 仍只登记真实 forward，不虚构 backward schema。
+  显式 fallthrough 按下例更新已有 forward 条目，完整保留多行及嵌套选项，不重复追加。
+  文档也允许 `.apply()` 接管 autograd、无需额外 override 的 `("baddbmm", baddbmm)`；
+  不能统一禁止额外 Autograd dispatch key，也不能用裸 key 替代 fallthrough 配对。
 - YAML backward id 和 mark 是任务名；没有独立 backward 时 `for` 指向真实前向
   ATen 注册，不能填写不存在的 `baddbmm_backward`。保留已有前向 metadata。
   新 backward 条目带 `aten` / `KernelGen`，stage 按实际情况填写；版本下限由提取器
   从目标 base CI 的 `MIN_NEW_STAGE_VERSION` 读取，不固定版本号。
 - 同时维护 source/impl/canonical 命名时，前向 impl 名是语义关联，不是待纠正的旧名。
   提取器不会把它统一改成 backward；`.name_plan` 会记录 mode、forward 和 module。
+
+```python
+from flag_gems.ops.xxx import xxx, xxx_backward  # ops/__init__.py
+# __all__ 中也包含 "xxx" 和 "xxx_backward"
+
+# src/flag_gems/__init__.py 的真实 forward 注册：
+(
+    "xxx",
+    xxx,
+    None,
+    ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+),
+```
+
+参考 [renorm backward PR #10014](https://github.com/flagos-ai/FlagGems/pull/10014)。
+静态门禁分别核对 import、`__all__`、host 接口定义、`.apply()`/Triton 链路及 dispatch 配置。
+提取器同时迁移公开 backward 的独立实现模块，更新已存在的前向配置，并保持操作幂等。
 
 ## Accuracy 与已有 mark 迁移
 

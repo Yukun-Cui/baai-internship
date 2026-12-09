@@ -15,6 +15,8 @@ description: >
 处理 backward 任务时先读 [references/backward.md](references/backward.md)。
 任务名/mark 与前向 wrapper/实现模块须分开：没有独立 ATen backward 的任务通过
 `autograd.Function` 实现，不能将前向 wrapper 机械重命名成 backward，也不能虚构注册。
+公开 backward host 接口（import + `__all__`）与前向 Autograd dispatch 接入分别检查；
+需要显式 fallthrough 时更新已有 forward 的完整配置，`.apply()` 无额外 override 的方式也受支持。
 
 ## Rules（违反会导致 PR 被拒）
 
