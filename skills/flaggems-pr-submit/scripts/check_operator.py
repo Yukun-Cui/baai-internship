@@ -37,7 +37,7 @@ import sys
 
 import yaml
 
-from backward_contract import resolve_backward_contract, validate_autograd_contract
+from backward_contract import implementation_modules, resolve_backward_contract, validate_autograd_contract
 from name_plan import load_name_plan
 from paths import (
     _mark_matches,
@@ -945,6 +945,14 @@ class OperatorChecker:
         ]
         lines = content.split("\n")
 
+        # pytest.param retains the device-specific fp64 availability mark.
+        # Normalize only the text used for dtype detection, keeping tests intact.
+        normalized = re.sub(
+            r"pytest\.param\((torch\.\w+),\s*marks=[^)]*\)", r"\1", content
+        )
+        if normalized != content:
+            return self._check_dtype_hardcoding(normalized, file_label, correct_const)
+
         def _has_comment_above(line_no):
             if line_no > 0:
                 prev_line = lines[line_no - 1].strip()
@@ -1400,7 +1408,10 @@ class OperatorChecker:
 
             if len(op_files) > 1:
                 if self.backward.autograd:
-                    allowed = {f"src/flag_gems/ops/{self.backward.kernel_module}.py"}
+                    allowed = {
+                        f"src/flag_gems/ops/{module}.py"
+                        for module in implementation_modules(self.repo_dir, self.backward)
+                    }
                     other_ops = [f for f in op_files if f not in allowed]
                 else:
                     other_ops = [f for f in op_files if self.op_name not in f]
@@ -1650,7 +1661,7 @@ class OperatorChecker:
         content = self.read_owned(self.test_path)
 
         has_nan_input = bool(re.search(
-            r"nan|torch\.nan|float\(['\"]nan['\"]\)|torch\.full.*nan", content, re.IGNORECASE
+            r"\bnan\b|torch\.nan|float\(['\"]nan['\"]\)|torch\.full.*\bnan\b", content, re.IGNORECASE
         ))
         has_equal_nan = "equal_nan=True" in content or "equal_nan = True" in content
 
@@ -1665,7 +1676,10 @@ class OperatorChecker:
     def check_worktree_diff(self):
         """Rule 19/32: 对比 PR 代码与 worktree 原始代码，确认一致性"""
         section("Worktree 一致性检查")
-        worktree_dir = os.path.join(self.repo_dir, ".worktrees", f"gen-{self.op_name}")
+        worktree_dir = (
+            self.name_plan.worktree_dir if self.name_plan
+            else os.path.join(self.repo_dir, ".worktrees", f"gen-{self.op_name}")
+        )
         if not os.path.isdir(worktree_dir):
             worktree_dir = os.path.join(self.repo_dir, ".worktrees", f"gen-{self.op_id}")
         if not os.path.isdir(worktree_dir):
@@ -2042,6 +2056,11 @@ class OperatorChecker:
                             continue
                         if any(p in name.upper() for p in allowed_patterns):
                             continue
+                        if (
+                            isinstance(node.value, ast.Call)
+                            and ast.unparse(node.value.func) in {"namedtuple", "collections.namedtuple"}
+                        ):
+                            continue  # An immutable result type declaration, like a class.
                         suspicious.append((node.lineno, name))
 
         if suspicious:
@@ -2072,6 +2091,21 @@ class OperatorChecker:
             return
 
         config_count = content.count("triton.Config(")
+        base = subprocess.run(
+            ["git", "show", f"{self.upstream_ref}:src/flag_gems/ops/{self.backward.kernel_module}.py"],
+            cwd=self.repo_dir, capture_output=True, text=True,
+        )
+        if base.returncode == 0 and config_count == base.stdout.count("triton.Config("):
+            current = ast.parse(content)
+            previous = ast.parse(base.stdout)
+            def autotune_decorators(tree):
+                return [ast.dump(decorator, include_attributes=False)
+                        for node in tree.body if isinstance(node, ast.FunctionDef)
+                        for decorator in node.decorator_list
+                        if "triton.autotune" in ast.unparse(decorator)]
+            if autotune_decorators(current) == autotune_decorators(previous):
+                ok("既有前向 autotune 配置未改动")
+                return
         if config_count:
             self.warnings.append(
                 f"kernel 中存在 inline triton.Config autotune 配置 ({config_count} 个)，"

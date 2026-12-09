@@ -173,6 +173,25 @@ def _scope(tree, mark, roots=None):
     return ast.Module(body=selected, type_ignores=[])
 
 
+def implementation_modules(repo, contract):
+    """Include the forward module and its task-specific backward kernels."""
+    modules = [contract.kernel_module]
+    if contract.autograd:
+        for module in modules:
+            path = Path(repo) / f"src/flag_gems/ops/{module}.py"
+            for node in read_tree(path).body:
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    candidate = node.module.removeprefix("flag_gems.ops.")
+                    if (
+                        node.module.startswith("flag_gems.ops.")
+                        and candidate == contract.task_name
+                        and candidate not in modules
+                        and (Path(repo) / f"src/flag_gems/ops/{candidate}.py").is_file()
+                    ):
+                        modules.append(candidate)
+    return modules
+
+
 def validate_autograd_contract(repo, contract, mark):
     """Static evidence of the autograd path; runtime accuracy remains mandatory."""
     if not contract.autograd:

@@ -18,6 +18,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -26,7 +27,7 @@ from datetime import datetime
 
 import yaml
 
-from backward_contract import resolve_backward_contract
+from backward_contract import implementation_modules, resolve_backward_contract
 from name_plan import build_name_plan
 from paths import resolve_op_names, test_file_id
 from targets import add_target_args, resolve_target
@@ -114,8 +115,7 @@ def get_changed_files(op_name, repo_dir, upstream_ref="upstream/infra-ci"):
     # 测试/benchmark 文件名去前导下划线（与裸算子共用），见 paths.test_file_id
     file_id = test_file_id(op_name)
     contract = resolve_backward_contract(repo_dir, op_name)
-    files = [
-        f"src/flag_gems/ops/{contract.kernel_module if contract.mode != 'forward' else op_name}.py",
+    files = [f"src/flag_gems/ops/{module}.py" for module in implementation_modules(repo_dir, contract)] + [
         "src/flag_gems/ops/__init__.py",
         "src/flag_gems/__init__.py",
         contract.test_file if contract.mode != "forward" else f"tests/test_{file_id}.py",
@@ -259,12 +259,17 @@ def format_pr_body(op_name, pr_data, repo_dir):
     if contract.autograd:
         backward_testing = (
             f"- Compared all differentiable input gradients through `{contract.forward_name}` autograd\n"
+            "- Passed device accuracy tests and CPU reference tests (`--ref=cpu --quick`)\n"
         )
     timing_note = (
         "Times repeated autograd.grad calls on a graph built by one untimed forward pass; "
         "includes autograd overhead.\n\n" if contract.autograd else ""
     )
-    module = contract.kernel_module if contract.mode != "forward" else op_name
+    modules = implementation_modules(repo_dir, contract)
+    kernel_files = "\n".join(
+        f"- `src/flag_gems/ops/{module}.py`: Triton implementation"
+        for module in modules
+    )
 
     body = (
         f"## Summary\n"
@@ -278,11 +283,9 @@ def format_pr_body(op_name, pr_data, repo_dir):
         f"{timing_note}"
         f"{perf_table}\n\n"
         f"## Files Changed\n"
-        f"- `src/flag_gems/ops/{module}.py`: Triton kernel implementation\n"
+        f"{kernel_files}\n"
         f"- `{contract.test_file}`: Accuracy test\n"
         f"- `{contract.benchmark_file}`: Performance benchmark\n"
-        f"- `src/flag_gems/ops/__init__.py`: Register import and `__all__`\n"
-        f"- `src/flag_gems/__init__.py`: Register to `_FULL_CONFIG`\n"
         f"- `conf/operators.yaml`: Add operator entry (kind: {kind})"
     )
 
@@ -307,6 +310,10 @@ def main():
     parser.add_argument("--canonical-name", help="最终提交使用的规范算子名")
     parser.add_argument("--impl-name", help="worktree 内部 wrapper/pytest mark/benchmark op_name")
     parser.add_argument("--dry-run", action="store_true", help="只验证不提交")
+    parser.add_argument(
+        "--min-arithmetic-speedup", type=float,
+        help="提交前要求 benchmark 算术平均加速比严格大于该值",
+    )
     add_target_args(parser)
     args = parser.parse_args()
 
@@ -321,6 +328,13 @@ def main():
         impl_name=args.impl_name,
     )
     op = plan.canonical_name
+    report_dir = os.environ.get("FLAGGEMS_PR_REPORT_DIR")
+    def save_report(suffix, content):
+        if report_dir:
+            os.makedirs(report_dir, exist_ok=True)
+            with open(os.path.join(report_dir, f"{op}.{suffix}"), "w") as report:
+                report.write(content)
+
     contract = resolve_backward_contract(repo, op)
     op_id = get_op_id(op, repo)
     # 测试/benchmark 文件名（与裸算子共用，无前导下划线）及本算子的 pytest mark。
@@ -400,16 +414,19 @@ def main():
         cwd=repo, timeout=180, check=False, capture=True,
         env=test_env,
     )
+    if result is not None:
+        save_report("accuracy.log", result.stdout + result.stderr)
     if result is None or result.returncode != 0:
         output = (result.stdout[-1000:] if result else "") + (result.stderr[-500:] if result else "")
         fatal(f"本地测试失败:\n{output}")
     ok("本地测试全部通过")
     if contract.autograd:
-        run(
+        cpu_result = run(
             ["python", "-m", "pytest", test_file, "-m", mark_id,
              "--ref=cpu", "--quick", "-x", "--timeout=60"],
-            cwd=repo, timeout=180, env=test_env,
+            cwd=repo, timeout=180, env=test_env, capture=True,
         )
+        save_report("cpu-accuracy.log", cpu_result.stdout + cpu_result.stderr)
         ok("backward CPU reference / quick 测试通过")
 
     # ── Step 4: benchmark ──
@@ -420,6 +437,8 @@ def main():
         cwd=repo, timeout=300, check=False, capture=True,
         env=test_env,
     )
+    if result is not None:
+        save_report("benchmark.log", result.stdout + result.stderr)
     if result is None or result.returncode != 0:
         output = (result.stdout[-1000:] if result else "") + (result.stderr[-500:] if result else "")
         fatal(f"benchmark 失败:\n{output}")
@@ -437,6 +456,7 @@ def main():
         pr_data = json.loads(result.stdout)
     except (json.JSONDecodeError, AttributeError) as e:
         fatal(f"gen_pr_description.py 输出解析失败: {e}")
+    save_report("json", json.dumps(pr_data, indent=2) + "\n")
 
     nv_rows = pr_data.get("nvidia_benchmark", {}).get("rows", [])
     nv_case_count = pr_data.get("nvidia_benchmark", {}).get("case_count", 0)
@@ -453,6 +473,14 @@ def main():
 
     if nv_case_count == 0:
         fatal("benchmark 无数据（0 case），请检查 benchmark 文件")
+
+    if args.min_arithmetic_speedup is not None and (
+        not math.isfinite(am_speedup) or am_speedup <= args.min_arithmetic_speedup
+    ):
+        fatal(
+            f"算术平均 speedup {am_speedup:.6f} 必须严格大于 "
+            f"{args.min_arithmetic_speedup}; 未提交、未 push、未创建 PR"
+        )
 
     # Empty or unrelated benchmark data must never produce a passing marker.
     gate_dir = os.path.join(repo, ".pr_gate")
