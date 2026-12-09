@@ -270,7 +270,7 @@ def validate_backward_exports(repo, contract):
 
 
 def validate_autograd_registration(repo, contract):
-    """Allow Function.apply alone or the documented Autograd fallthrough pair."""
+    """Require explicit Autograd fallthrough separately from Function.apply."""
     entries = full_config_entries(read_tree(Path(repo) / "src/flag_gems/__init__.py"))
     forward_entries = [
         item for item in entries if item.elts[1].id == contract.forward_name
@@ -287,13 +287,17 @@ def validate_autograd_registration(repo, contract):
         )
     for item in forward_entries:
         if len(item.elts) < 4:
-            continue  # Function.apply is sufficient when no dispatch override is set.
+            missing.append(
+                f"src/flag_gems/__init__.py: {item.elts[0].value} requires explicit Autograd fallthrough; Function.apply alone is insufficient"
+            )
+            continue
         extra = item.elts[3]
         if not isinstance(extra, (ast.Tuple, ast.List)):
             missing.append(
                 f"{item.elts[0].value}: Autograd dispatch options must be explicit tuples"
             )
             continue
+        has_fallthrough = False
         for option in extra.elts:
             if _is_autograd_key(option):
                 missing.append(
@@ -311,6 +315,12 @@ def validate_autograd_registration(repo, contract):
                     missing.append(
                         f"{item.elts[0].value}: Autograd override must use torch.library.fallthrough_kernel"
                     )
+                else:
+                    has_fallthrough = True
+        if not has_fallthrough:
+            missing.append(
+                f"src/flag_gems/__init__.py: {item.elts[0].value} must include (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel)"
+            )
     if any(
         item.elts[0].value == contract.task_name
         or item.elts[1].id == contract.task_name

@@ -67,8 +67,8 @@ python /path/to/flaggems-pr-submit/scripts/submit_operator.py <op> \
 
 - Backward 算子支持独立 ATen backward 和前向 autograd 两条路径，详见
   [backward 规则](references/backward.md)。无独立 backward 时，CLI 仍传 backward
-  任务名，脚本提取实际前向/反向模块，导出公开 backward host 接口，保留或更新前向
-  Autograd fallthrough 配置，并按 backward mark 跑测试与计时。
+  任务名，脚本提取实际前向/反向模块，同时更新两个初始化文件：导出公开 backward
+  host 接口，并为前向配置显式 Autograd fallthrough，再按 backward mark 跑测试与计时。
 
 - 每个 PR 只提交一个 aten 算子。
 - 不要手动跳过 `submit_operator.py` 的中间步骤；失败后先修复，再重新运行。

@@ -6,7 +6,9 @@ backward 任务另按 [backward.md](backward.md) 区分独立 ATen 与 autograd 
 无独立 backward 时，实现模块和注册是前向名，YAML id / mark / benchmark op_name 是
 backward 名；核对所有输入梯度、显式前向 gems_op 和 `is_backward=True`。
 另核对 backward host 接口的 import + `__all__`；不能只导出前向。
-Autograd fallthrough 和 `.apply()` 链路独立检查，已有 forward 的多行配置必须完整迁移，禁止重复注册。
+两个初始化文件都必须更新：`src/flag_gems/ops/__init__.py` 导出 backward，
+`src/flag_gems/__init__.py` 为 forward 配置显式 Autograd fallthrough。
+fallthrough 和 `.apply()` 链路独立检查，不能互相替代；多行配置必须完整迁移，禁止重复注册。
 
 ## 文件完整性
 

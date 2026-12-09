@@ -220,11 +220,12 @@ aten::add.Scalar
 - 独立 ATen backward：按真实 schema 实现、注册和直接测试；benchmark 不设
   `is_backward=True`，避免误测二阶梯度。
 - 无独立 ATen backward：在实际前向模块接入 `autograd.Function.apply`，反向调用 Triton；
-  同时提供公开的 `<task_backward>` host 接口，在 `ops/__init__.py` 导入并加入 `__all__`，
+  同时提供公开的 `<task_backward>` host 接口，在 `src/flag_gems/ops/__init__.py` 导入并加入 `__all__`，
   保留前向导出。公开接口与 Autograd 接入是两项独立检查。
-- `_FULL_CONFIG` 只注册真实前向 wrapper；需要显式 Autograd fallthrough 时更新已有条目，
+- 两个初始化文件都必须更新：`src/flag_gems/__init__.py` 的 `_FULL_CONFIG` 只注册真实
+  前向 wrapper，必须更新已有条目的显式 Autograd fallthrough，
   使用 `None, ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)`，不重复注册。
-  文档允许 `.apply()` 无额外 dispatch override 的配置，不能一律禁止额外 dispatch key。
+  `.apply()` 不能替代这项 dispatch 配置，不能只改 `ops/__init__.py`。
   YAML 的 backward id 对应 backward mark，`for` 引用真实前向 ATen 注册名。
 - accuracy 用相同的输出梯度分别对 PyTorch / Gems 前向结果求输入梯度，并逐个比较；
   benchmark 设置 backward `op_name`、`is_backward=True` 和显式前向 `gems_op`。

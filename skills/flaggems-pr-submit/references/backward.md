@@ -21,13 +21,13 @@
   不可微输入和非 Tensor 参数对应 `None`；广播输入梯度按输入 shape 归约。
 - 在现有前向模块中补反向，或由前向模块导入任务专属 backward 模块。必须提供
   `<task_backward>(...)` host 接口封装 Triton 启动，`Function.backward` 调它；
-  `ops/__init__.py` 同时 import 前向和 backward 接口，并在 `__all__` 中公开两者，
+  `src/flag_gems/ops/__init__.py` 同时 import 前向和 backward 接口，并在 `__all__` 中公开两者，
   让 `flag_gems.<task_backward>` 可直接调用。禁止把 JIT kernel 当公开接口导出。
-- **公开 backward 接口和 Autograd dispatch 接入分别验收**。没有独立 ATen schema
+- **两个初始化文件都必须更新，公开 backward 接口和 Autograd dispatch 接入分别验收**。没有独立 ATen schema
   不代表不导出 Python backward。`_FULL_CONFIG` 仍只登记真实 forward，不虚构 backward schema。
-  显式 fallthrough 按下例更新已有 forward 条目，完整保留多行及嵌套选项，不重复追加。
-  文档也允许 `.apply()` 接管 autograd、无需额外 override 的 `("baddbmm", baddbmm)`；
-  不能统一禁止额外 Autograd dispatch key，也不能用裸 key 替代 fallthrough 配对。
+  `src/flag_gems/__init__.py` 必须按下例为已有 forward 条目添加显式 fallthrough，
+  完整保留多行及嵌套选项，不重复追加。不能仅保留 `("baddbmm", baddbmm)`，
+  `.apply()` 不能替代这项配置，也不能用裸 key 替代 fallthrough 配对。
 - YAML backward id 和 mark 是任务名；没有独立 backward 时 `for` 指向真实前向
   ATen 注册，不能填写不存在的 `baddbmm_backward`。保留已有前向 metadata。
   新 backward 条目带 `aten` / `KernelGen`，stage 按实际情况填写；版本下限由提取器

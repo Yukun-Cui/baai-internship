@@ -16,13 +16,14 @@
 - 提供可直接调用的 host 接口 `{{OPERATOR}}(...)`，封装反向 Triton kernel 的启动，
   `Function.backward` 调用该接口。即使没有对应 ATen schema，也必须能通过
   `flag_gems.{{OPERATOR}}(...)` 调用；不得仅有私有反向 helper。
-- `ops/__init__.py` 分别导入前向 wrapper 和 `{{OPERATOR}}`，并把两者加入 `__all__`。
+- **两个初始化文件都必须更新**。`src/flag_gems/ops/__init__.py` 分别导入前向 wrapper
+  和 `{{OPERATOR}}`，并把两者加入 `__all__`。
   导出的是 Python host 接口，不是 `@triton.jit` kernel。
-- **Python backward 导出与 Autograd dispatch 接入分别检查**：`_FULL_CONFIG` 只注册真实
-  forward，不虚构 ATen backward；需要显式 Autograd fallthrough 时，更新已有 forward
+- `src/flag_gems/__init__.py` 的 `_FULL_CONFIG` 只注册真实
+  forward，不虚构 ATen backward；必须显式配置 Autograd fallthrough，更新已有 forward
   条目为下面的完整配置，不重复追加同名注册，也不能只写裸 `AUTOGRAD_DISPATCH_KEY`。
-  文档中的 `.apply()` 方式若不需要额外 dispatch override，可保留 `("forward_name", forward_name)`；
-  `.apply()` 接入和公开 backward 导出仍都必须存在。
+  **Python backward 导出与 Autograd dispatch 接入分别检查**；`.apply()` 不能替代顶层
+  dispatch 配置，不能只完成其中一个初始化文件。
 
 ```python
 (
