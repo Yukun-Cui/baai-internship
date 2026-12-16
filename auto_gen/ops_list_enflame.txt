@@ -8,6 +8,3 @@
 #
 # 可用 extract_enflame_failed_ops.py 从 Excel 自动生成本列表。
 #
-# 示例：
-relu
-sigmoid

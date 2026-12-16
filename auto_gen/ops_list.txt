@@ -8,24 +8,3 @@
 # Tests/benchmarks must use the backward task's pytest mark; autograd benchmarks
 # use the forward callables, explicit gems_op, and is_backward=True.
 # Add the batch's operator names below, one per line.
-
-lift_fresh_backward
-linalg_cholesky_ex_backward
-linalg_cross_backward
-linalg_eig_backward
-linalg_householder_product_backward
-linalg_inv_ex_backward
-linalg_lstsq_backward
-linalg_lu_backward
-linalg_lu_factor_ex_backward
-linalg_lu_solve_backward
-linalg_matrix_exp_backward
-linalg_matrix_sqrth_backward
-linalg_pinv_backward
-linalg_polar_backward
-linalg_qr_backward
-linalg_solve_triangular_backward
-linalg_vector_norm_backward
-log_backward
-log_normal_backward_
-log_sigmoid_forward_backward
