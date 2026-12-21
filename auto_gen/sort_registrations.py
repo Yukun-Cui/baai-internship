@@ -47,7 +47,7 @@ def sort_operators_yaml(yaml_path: Path, check_only: bool = False) -> bool:
         print("    Please fix duplicates manually before sorting.")
         return False
 
-    sorted_ids = sorted(ids)
+    sorted_ids = sorted(ids, key=str.casefold)
     is_sorted = ids == sorted_ids
 
     if check_only:
@@ -63,7 +63,7 @@ def sort_operators_yaml(yaml_path: Path, check_only: bool = False) -> bool:
         print(f"✅ {yaml_path} already sorted")
         return True
 
-    data["ops"].sort(key=lambda op: op["id"])
+    data["ops"].sort(key=lambda op: op["id"].casefold())
 
     with open(yaml_path, "w") as f:
         yaml.dump(data, f)
@@ -95,7 +95,7 @@ def sort_ops_init_all(init_path: Path, check_only: bool = False) -> bool:
             if match:
                 entries.append(match.group(1))
 
-    sorted_entries = sorted(entries)
+    sorted_entries = sorted(entries, key=str.casefold)
     is_sorted = sorted_entries == entries
 
     if check_only:
@@ -129,127 +129,68 @@ def sort_ops_init_all(init_path: Path, check_only: bool = False) -> bool:
 def sort_full_config(init_path: Path, check_only: bool = False) -> bool:
     """Sort _FULL_CONFIG in __init__.py."""
     content = init_path.read_text()
+    try:
+        tree = ast.parse(content)
+    except SyntaxError as error:
+        print(f"❌ {init_path}: {error}")
+        return False
 
-    # Find _FULL_CONFIG section (it's a tuple)
-    config_match = re.search(r"(_FULL_CONFIG\s*=\s*\()(.*?)(\n\))", content, re.DOTALL)
-
-    if not config_match:
+    value = next(
+        (
+            node.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, (ast.Tuple, ast.List))
+            and any(
+                isinstance(target, ast.Name) and target.id == "_FULL_CONFIG"
+                for target in node.targets
+            )
+        ),
+        None,
+    )
+    if value is None:
         print(f"Warning: _FULL_CONFIG not found in {init_path}")
         return True
 
-    prefix = config_match.group(1)
-    config_body = config_match.group(2)
-    suffix = config_match.group(3)
-    try:
-        value = next(
-            node.value
-            for node in ast.parse(content).body
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(t, ast.Name) and t.id == "_FULL_CONFIG" for t in node.targets
-            )
-        )
-        entry_ends = {node.lineno: node.end_lineno for node in value.elts}
-    except (SyntaxError, StopIteration, AttributeError):
-        print(f"❌ {init_path}: cannot parse _FULL_CONFIG safely")
-        return False
-    body_start_line = content[: config_match.start(2)].count("\n") + 1
+    lines = content.splitlines(keepends=True)
+    entries = []
+    previous_end = value.lineno
+    for entry in value.elts:
+        start, end = entry.lineno - 1, entry.end_lineno
+        if start < previous_end or end >= value.end_lineno:
+            print(f"❌ {init_path}: _FULL_CONFIG requires one entry per logical line")
+            return False
 
-    # Parse entries (handles single-line tuples, multi-line tuples, and comments)
-    entries = (
-        []
-    )  # (sort_key, original_text) — sort_key is aten_name or None for comments
-    lines = config_body.split("\n")
-    i = 0
-    while i < len(lines):
-        stripped = lines[i].strip()
-        if not stripped:
-            i += 1
-            continue
+        # Conditional and unpacked registrations keep their positions.
+        if isinstance(entry, ast.Tuple) and entry.elts:
+            key = entry.elts[0]
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                while start > previous_end and lines[start - 1].lstrip().startswith("#"):
+                    start -= 1
+                entries.append((key.value, start, end, lines[start:end]))
+        previous_end = end
 
-        if stripped.startswith("#"):
-            # Comment line — extract aten_name if it looks like a commented-out tuple
-            comment_match = re.search(r'\("([^"]+)"', stripped)
-            sort_key = comment_match.group(1) if comment_match else None
-            entries.append((sort_key, lines[i].rstrip()))
-            i += 1
-            continue
-
-        if (
-            stripped.startswith("(")
-            and stripped.endswith("),")
-            and entry_ends.get(body_start_line + i) == body_start_line + i
-        ):
-            # Single-line tuple: ("aten_name", func_name),
-            match = re.match(r'\("([^"]+)"', stripped)
-            if match:
-                entries.append((match.group(1), lines[i].rstrip()))
-            i += 1
-            continue
-
-        if stripped.startswith("("):
-            # Use the outer AST span: nested dispatch tuples also end in '),'.
-            end_line = entry_ends.get(body_start_line + i)
-            if end_line is None:
-                print(
-                    f"❌ {init_path}: cannot locate full registration at line {body_start_line + i}"
-                )
-                return False
-            end_index = end_line - body_start_line + 1
-            block_lines = lines[i:end_index]
-            i = end_index
-            block_text = "\n".join(line.rstrip() for line in block_lines)
-            match = re.search(r'"([^"]+)"', block_text)
-            sort_key = match.group(1) if match else None
-            entries.append((sort_key, block_text))
-            continue
-
-        i += 1
-
-    # Fail if any entry could not be parsed — don't silently reorder them
-    sortable = [(key, text) for key, text in entries if key is not None]
-    unsortable = [(key, text) for key, text in entries if key is None]
-    if unsortable:
-        print(
-            f"❌ Error: {len(unsortable)} entries in _FULL_CONFIG could not be parsed:"
-        )
-        for _, text in unsortable:
-            first_line = text.split("\n")[0].strip()
-            print(f"    - {first_line}")
-        print("    Please fix them manually before sorting.")
-        return False
-
-    sorted_entries = sorted(sortable, key=lambda x: x[0])
-    is_sorted = sorted_entries == sortable
-
-    if check_only:
-        if not is_sorted:
-            print(f"❌ {init_path} _FULL_CONFIG is not sorted")
-            for i, (u, s) in enumerate(zip(sortable, sorted_entries)):
-                if u[0] != s[0]:
-                    print(
-                        f"  First mismatch at position {i}: '{u[0]}' should be '{s[0]}'"
-                    )
-                    break
-        return is_sorted
-
-    if is_sorted:
+    sorted_entries = sorted(entries, key=lambda entry: entry[0].casefold())
+    if entries == sorted_entries:
         print(f"✅ {init_path} _FULL_CONFIG already sorted")
         return True
+    if check_only:
+        print(f"❌ {init_path} _FULL_CONFIG is not sorted by key.casefold()")
+        return False
 
-    # Reconstruct — preserve original indentation and multi-line format
-    new_lines = [text for _, text in sorted_entries]
+    for (_, start, end, _), (_, _, _, source) in zip(
+        reversed(entries), reversed(sorted_entries)
+    ):
+        lines[start:end] = source
 
-    new_config_body = "\n" + "\n".join(new_lines)
-    new_content = (
-        content[: config_match.start()]
-        + prefix
-        + new_config_body
-        + suffix
-        + content[config_match.end() :]
-    )
+    updated = "".join(lines)
+    try:
+        ast.parse(updated)
+    except SyntaxError as error:
+        print(f"❌ {init_path}: sorting would produce invalid Python ({error})")
+        return False
 
-    init_path.write_text(new_content)
+    init_path.write_text(updated)
     print(f"✅ Sorted {init_path} _FULL_CONFIG")
     return True
 
