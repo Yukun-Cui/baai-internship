@@ -228,8 +228,8 @@ grep -E "@triton|def op_func|@pointwise_dynamic" src/flag_gems/ops/{{OPERATOR}}.
 注意工具函数通过 `from . import accuracy_utils as utils` 导入，使用时**带 `utils.` 前缀**
 （如 `utils.POINTWISE_SHAPES`、`utils.FLOAT_DTYPES`、`utils.to_reference`、`utils.gems_assert_close`）。
 
-⚠️ **完整性校验要求**：`tests/test_{{OPERATOR}}.py` 中**每个 ATen 变体都必须有对应的 `@pytest.mark.<变体名>`**
-（如 `@pytest.mark.{{OPERATOR}}`、`@pytest.mark.{{OPERATOR}}_`），缺少会导致校验失败并触发返工。
+⚠️ **完整性校验要求**：`tests/test_{{OPERATOR}}.py` 中**每个 ATen 变体都必须有对应的 `@pytest.mark.<id>`**。
+标记名使用 `conf/operators.yaml` 中该 ATen 变体对应的 `id`，例如 `random_.from` 对应 `@pytest.mark.random_from_`。
 
 **一元 pointwise 测试模板**（参考 `tests/test_relu.py`）：
 
@@ -354,8 +354,8 @@ CUDA_VISIBLE_DEVICES={{GPU_ID}} {{PYTHON_PATH}} -c "import sys; sys.path.insert(
 **先阅读一个同类算子的现有 benchmark 文件**（如 `benchmark/test_relu.py`），了解 `base` 与 `consts` 的用法。
 工具通过 `from . import base, consts` 导入，一元 pointwise 用 `base.UnaryPointwiseBenchmark`。
 
-⚠️ **完整性校验要求**：`benchmark/test_{{OPERATOR}}.py` 中**每个 ATen 变体都必须有对应的 `@pytest.mark.<变体名>`**，
-缺少会导致校验失败并触发返工。
+⚠️ **完整性校验要求**：`benchmark/test_{{OPERATOR}}.py` 中**每个 ATen 变体都必须有对应的 `@pytest.mark.<id>`**。
+标记名与 accuracy 测试使用同一个 YAML `id`。
 
 **一元 pointwise benchmark 模板**（参考 `benchmark/test_relu.py`）：
 ```python

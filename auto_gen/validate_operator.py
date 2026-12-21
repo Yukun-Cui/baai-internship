@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import sys
+from collections import defaultdict
 from typing import Any
 
 from backward_support import (
@@ -29,43 +30,6 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
-def parse_variants_from_aten_ops(aten_ops: list[str]) -> dict[str, str]:
-    """
-    Parse operator variants from registered ATen ops.
-
-    Args:
-        aten_ops: List like ['sign', 'sign.out', 'sign_']
-
-    Returns:
-        Dict mapping variant type to operator ID:
-        {
-            'base': 'sign',
-            'inplace': 'sign_',
-            'out': 'sign_out'
-        }
-    """
-    variants = {}
-
-    for op in aten_ops:
-        if op.endswith("_"):
-            # In-place variant
-            base = op[:-1]
-            variants["inplace"] = op
-            if "base" not in variants:
-                variants["base"] = base
-        elif ".out" in op:
-            # Out variant
-            base = op.replace(".out", "")
-            variants["out"] = base + "_out"
-            if "base" not in variants:
-                variants["base"] = base
-        else:
-            # Base variant
-            variants["base"] = op
-
-    return variants
-
-
 def infer_aten_ops_from_worktree(worktree_path: str, operator: str) -> list[str]:
     """
     Infer registered ATen ops by parsing src/flag_gems/__init__.py.
@@ -76,73 +40,83 @@ def infer_aten_ops_from_worktree(worktree_path: str, operator: str) -> list[str]
         List of aten ops like ['sign', 'sign.out', 'sign_']
     """
     wrappers = {operator, f"{operator}_", f"{operator}_out"}
-    aten_names = {operator, f"{operator}_", f"{operator}.out"}
+    aten_names = {operator, f"{operator}_"}
     return [
         name
         for name, wrapper in registrations(worktree_path).items()
-        if name in aten_names or wrapper in wrappers
+        if name.split(".", 1)[0] in aten_names or wrapper in wrappers
     ]
 
 
-def check_operators_yaml(
-    worktree_path: str, variants: dict[str, str]
-) -> dict[str, Any]:
-    """
-    Check if operator is registered in conf/operators.yaml with KernelGen label.
-
-    Returns:
-        {
-            "valid": bool,
-            "missing": list[str],
-            "found": list[str]
-        }
-    """
+def read_operator_entries(worktree_path: str) -> dict[str, dict]:
     if yaml is None:
-        return {
-            "valid": False,
-            "missing": ["pyyaml not installed"],
-            "found": [],
-        }
+        raise ValueError("pyyaml not installed")
 
     yaml_path = os.path.join(worktree_path, "conf", "operators.yaml")
-    if not os.path.exists(yaml_path):
-        return {
-            "valid": False,
-            "missing": ["conf/operators.yaml not found"],
-            "found": [],
-        }
-
     try:
         with open(yaml_path) as f:
-            data = yaml.safe_load(f)
-    except Exception as e:
-        return {
-            "valid": False,
-            "missing": [f"Failed to parse operators.yaml: {e}"],
-            "found": [],
-        }
+            data = yaml.load(f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    except FileNotFoundError as e:
+        raise ValueError("conf/operators.yaml not found") from e
+    except (OSError, UnicodeError, yaml.YAMLError) as e:
+        raise ValueError(f"Failed to read conf/operators.yaml: {e}") from e
 
-    ops = data.get("ops", [])
-    op_ids = {op.get("id"): op for op in ops}
+    entries = data.get("ops") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict) or not isinstance(entry.get("id"), str)
+        for entry in entries
+    ):
+        raise ValueError(
+            "conf/operators.yaml must contain an 'ops' list of entries with IDs"
+        )
+    return {entry["id"]: entry for entry in entries}
 
+
+def resolve_operator_ids(
+    operator: str,
+    aten_ops: list[str],
+    entries: dict[str, dict],
+    wrappers: dict[str, str],
+) -> tuple[list[str], list[str]]:
+    """Resolve each ATen registration to an operator ID using YAML's `for` lists."""
+    ids_by_aten = defaultdict(set)
+    for op_id, entry in entries.items():
+        names = entry.get("for")
+        if not isinstance(names, list):
+            continue
+        for name in names:
+            if isinstance(name, str) and ("_backward" not in op_id or "backward" in name):
+                # Autograd backward entries also reference their forward ATen names.
+                ids_by_aten[name].add(op_id)
+
+    operator_ids = []
     missing = []
-    found = []
-
-    for variant_type, op_id in variants.items():
-        if op_id not in op_ids:
-            missing.append(f"operators.yaml: {op_id} not found")
-        else:
-            op_entry = op_ids[op_id]
-            labels = op_entry.get("labels", [])
-            if "KernelGen" not in labels:
-                missing.append(f"operators.yaml: {op_id} missing 'KernelGen' label")
+    for name in dict.fromkeys(aten_ops):
+        candidates = ids_by_aten.get(name, set())
+        if len(candidates) == 1:
+            operator_ids.append(next(iter(candidates)))
+        elif candidates:
+            # Multiple entries may reference an overload, such as an alias or a
+            # specialization. Prefer IDs associated with this registration or task.
+            dispatch_id = name.replace(".", "_")
+            wrapper = wrappers.get(name, "")
+            base = name.split(".", 1)[0]
+            preferred = [dispatch_id, wrapper, operator, base]
+            preferred += [op_id.lstrip("_") for op_id in preferred]
+            op_id = next((op_id for op_id in preferred if op_id in candidates), None)
+            if op_id is None:
+                missing.append(
+                    f"operators.yaml: multiple IDs reference ATen op {name!r} in 'for': "
+                    + ", ".join(sorted(candidates))
+                )
             else:
-                found.append(op_id)
+                operator_ids.append(op_id)
+        else:
+            missing.append(f"operators.yaml: no 'for' entry references ATen op {name!r}")
+    return list(dict.fromkeys(operator_ids)), missing
 
-    return {"valid": len(missing) == 0, "missing": missing, "found": found}
 
-
-def check_pytest_marks(file_path: str, variants: dict[str, str]) -> dict[str, Any]:
+def check_pytest_marks(file_path: str, operator_ids: list[str]) -> dict[str, Any]:
     """
     Check if test/benchmark file has pytest.mark decorators for all variants.
 
@@ -173,7 +147,7 @@ def check_pytest_marks(file_path: str, variants: dict[str, str]) -> dict[str, An
     missing = []
     found = []
 
-    for variant_type, op_id in variants.items():
+    for op_id in operator_ids:
         # Look for @pytest.mark.<op_id>
         mark_pattern = rf"@pytest\.mark\.{re.escape(op_id)}\b"
         if not re.search(mark_pattern, content):
@@ -207,28 +181,18 @@ def validate_operator(
             }
         }
     """
-    contract = resolve_backward_contract(worktree_path, operator)
-    if contract.autograd:
-        variants = {"backward": operator.lstrip("_")}
-        checks = {"operators_yaml": check_operators_yaml(worktree_path, variants)}
-        for key, relative in (("test_file", contract.test_file),
-                              ("benchmark_file", contract.benchmark_file)):
-            checks[key] = check_pytest_marks(os.path.join(worktree_path, relative), variants)
-        missing = [item for check in checks.values() for item in check["missing"]]
-        missing.extend(validate_autograd_contract(worktree_path, contract, operator.lstrip("_")))
-        yaml_path = os.path.join(worktree_path, "conf/operators.yaml")
-        if yaml is not None and os.path.isfile(yaml_path):
-            with open(yaml_path) as f:
-                entries = (yaml.safe_load(f) or {}).get("ops", [])
-            entry = next((e for e in entries if e.get("id") == operator.lstrip("_")), {})
-            registered = infer_aten_ops_from_worktree(worktree_path, contract.forward_name)
-            if not entry.get("for") or not set(entry["for"]) <= set(registered):
-                missing.append("autograd backward YAML 'for' must reference the registered forward ATen operator")
-        return {"valid": not missing, "missing": missing, "checks": checks,
-                "backward_mode": contract.mode}
+    try:
+        entries = read_operator_entries(worktree_path)
+    except ValueError as e:
+        missing = [str(e)]
+        return {
+            "valid": False,
+            "missing": missing,
+            "checks": {"operators_yaml": {"valid": False, "missing": missing, "found": []}},
+        }
 
-    # Fallback: if aten_ops is empty, try to infer from worktree
-    if not aten_ops:
+    contract = resolve_backward_contract(worktree_path, operator)
+    if not contract.autograd and not aten_ops:
         logger.debug(
             f"aten_ops_registered missing or empty, inferring from worktree for {operator}"
         )
@@ -246,31 +210,53 @@ def validate_operator(
                 "checks": {},
             }
 
-    variants = parse_variants_from_aten_ops(aten_ops)
-    logger.debug(f"Parsed variants for {operator}: {variants}")
+    if contract.autograd:
+        operator_ids = [operator.lstrip("_")]
+        yaml_missing = []
+    else:
+        operator_ids, yaml_missing = resolve_operator_ids(
+            operator, aten_ops, entries, registrations(worktree_path)
+        )
+    logger.debug(f"Resolved operator IDs for {operator}: {operator_ids}")
 
-    checks = {}
-    all_missing = []
-
-    # Check operators.yaml
-    checks["operators_yaml"] = check_operators_yaml(worktree_path, variants)
-    all_missing.extend(checks["operators_yaml"]["missing"])
-
-    # Check test file
-    test_file = os.path.join(worktree_path, contract.test_file)
-    checks["test_file"] = check_pytest_marks(test_file, variants)
-    all_missing.extend(checks["test_file"]["missing"])
-
-    # Check benchmark file
-    benchmark_file = os.path.join(worktree_path, contract.benchmark_file)
-    checks["benchmark_file"] = check_pytest_marks(benchmark_file, variants)
-    all_missing.extend(checks["benchmark_file"]["missing"])
-
-    return {
-        "valid": len(all_missing) == 0,
-        "missing": all_missing,
-        "checks": checks,
+    found = []
+    for op_id in operator_ids:
+        if op_id not in entries:
+            yaml_missing.append(f"operators.yaml: {op_id} not found")
+        elif "KernelGen" not in (entries[op_id].get("labels") or []):
+            yaml_missing.append(f"operators.yaml: {op_id} missing 'KernelGen' label")
+        else:
+            found.append(op_id)
+    checks = {
+        "operators_yaml": {
+            "valid": not yaml_missing,
+            "missing": yaml_missing,
+            "found": found,
+        },
+        "test_file": check_pytest_marks(
+            os.path.join(worktree_path, contract.test_file), operator_ids
+        ),
+        "benchmark_file": check_pytest_marks(
+            os.path.join(worktree_path, contract.benchmark_file), operator_ids
+        ),
     }
+    missing = [item for check in checks.values() for item in check["missing"]]
+    if contract.autograd:
+        op_id = operator_ids[0]
+        missing.extend(validate_autograd_contract(worktree_path, contract, op_id))
+        forward_names = entries.get(op_id, {}).get("for") or []
+        registered = infer_aten_ops_from_worktree(worktree_path, contract.forward_name)
+        if not forward_names or not set(forward_names).issubset(registered):
+            missing.append(
+                "autograd backward YAML 'for' must reference the registered forward ATen operator"
+            )
+        return {
+            "valid": not missing,
+            "missing": missing,
+            "checks": checks,
+            "backward_mode": contract.mode,
+        }
+    return {"valid": not missing, "missing": missing, "checks": checks}
 
 
 def main():

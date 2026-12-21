@@ -841,10 +841,23 @@ def schedule_retry_or_fail(
     items so the next attempt reuses the same worktree and completes them.
     Returns True if scheduled for retry, False if marked as failed.
     """
+    missing = (
+        validation_result["missing"]
+        if validation_result is not None and not validation_result["valid"]
+        else []
+    )
+    error_msg = result.get("error_message")
+    if missing:
+        validation_error = "Validation incomplete: " + ", ".join(missing)
+        if error_msg and error_msg != "null":
+            error_msg = f"{error_msg}\n{validation_error}"
+        else:
+            error_msg = validation_error
+
     if attempt + 1 >= max_retries:
         logger.error(
             f"[FAILED] {operator} after {attempt + 1} attempts: "
-            f"{result.get('error_message', 'unknown')}"
+            f"{error_msg or 'unknown'}"
         )
         summary.update_operator(
             operator,
@@ -852,26 +865,22 @@ def schedule_retry_or_fail(
             accuracy_passed=result.get("accuracy_passed", False),
             duration_seconds=round(duration),
             end_time=datetime.now(timezone.utc).isoformat(),
-            error_message=result.get("error_message"),
+            error_message=error_msg,
             cc_result=result,
         )
         return False
 
-    if needs_fixup and validation_result:
+    if needs_fixup and missing:
         logger.warning(
             f"[FIXUP] {operator} (attempt {attempt + 1}/{max_retries}, "
             f"reason: validation incomplete)"
         )
-        error_msg = (
-            f"Validation incomplete: {', '.join(validation_result['missing'][:3])}..."
-        )
-        queue.append((operator, attempt + 1, validation_result["missing"]))
+        queue.append((operator, attempt + 1, missing))
     else:
         logger.warning(
             f"[RETRY] {operator} (attempt {attempt + 1}/{max_retries}, "
-            f"reason: {result.get('error_message', 'unknown')})"
+            f"reason: {error_msg or 'unknown'})"
         )
-        error_msg = result.get("error_message")
         queue.append((operator, attempt + 1))
 
     summary.update_operator(
