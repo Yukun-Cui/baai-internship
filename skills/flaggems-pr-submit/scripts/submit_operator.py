@@ -311,6 +311,11 @@ def main():
     parser.add_argument("--impl-name", help="worktree 内部 wrapper/pytest mark/benchmark op_name")
     parser.add_argument("--dry-run", action="store_true", help="只验证不提交")
     parser.add_argument(
+        "--optimization",
+        action="store_true",
+        help="提交已有算子的性能优化，使用 [KernelGen][Nvidia] Optimize 标题",
+    )
+    parser.add_argument(
         "--min-arithmetic-speedup", type=float,
         help="提交前要求 benchmark 算术平均加速比严格大于该值",
     )
@@ -495,7 +500,8 @@ def main():
         print("  ⚠ DRY RUN — 跳过 git 操作")
     else:
         run(["git", "add"] + files, cwd=repo)
-        msg = f"[KernelGen][Nvidia] Add {op} operator with Triton kernel"
+        verb = "Optimize" if args.optimization else "Add"
+        msg = f"[KernelGen][Nvidia] {verb} {op} operator with Triton kernel"
         result = subprocess.run(
             ["git", "diff", "--cached", "--name-only"],
             cwd=repo, capture_output=True, text=True,
@@ -533,7 +539,8 @@ def main():
     # ── Step 8: create PR ──
     step(8, "创建上游 PR")
     body = format_pr_body(op, pr_data, repo)
-    title = f"[KernelGen][Nvidia] Add {op} operator with Triton kernel"
+    verb = "Optimize" if args.optimization else "Add"
+    title = f"[KernelGen][Nvidia] {verb} {op} operator with Triton kernel"
 
     # Rule 17: PR body must not carry AI/co-author attribution (CLA CI fails).
     if AI_ATTRIBUTION_RE.search(body) or AI_ATTRIBUTION_RE.search(title):

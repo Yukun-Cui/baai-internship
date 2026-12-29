@@ -27,7 +27,8 @@ Autograd fallthrough 配置；`.apply()` 不能替代顶层 dispatch 配置。
 4. **不导出 triton kernel** — `__all__` 只导出 wrapper（脚本检查）
 5. **_FULL_CONFIG 映射到 wrapper** — 不是 kernel 函数（脚本检查）
 6. **yaml 条目唯一** — 不允许重复 id（脚本检查）
-7. **PR 描述用英文** — 模板见 `references/pr-template.md`
+7. **PR 描述用英文** — 主线算子优化 PR 的标题和正文固定遵循 `references/pr-format-memory.md`，模板见 `references/pr-template.md`
+7a. **性能优化必须显式使用 `--optimization`** — `submit_operator.py` 会将 commit message 和 PR title 固定生成为 `[KernelGen][Nvidia] Optimize <operator> operator with Triton kernel`。未通过格式核对不得 push 或创建 PR。
 8. **禁止调用私有 API** — `torch._xxx` 在测试/benchmark 中禁用（脚本检查）。允许被测算子本身的 aten dispatch
 9. **每个 PR 只含一个 aten 算子** — 脚本通过 git diff 自动验证
 10. **使用规范命名** — 规范名由调用方通过 `--canonical-name` 显式给出；如果生成名和规范名不同，最终 diff 必须全部使用规范名
